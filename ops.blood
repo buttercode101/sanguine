@@ -372,16 +372,16 @@ pub fn start_relay(port: u16) -> (bool, u64, str) needs { std.sys.Fs, std.sys.Pr
     if !made { return (false, 0u64, "Could not create .sanguine directory.".clone()) }
     let exe = try { std.sys.Process.self_path()? } catch { _ => "sanguine".clone() }
     let q = shell_quote(exe)
-    let script = "rm -f $RELAY_PID_FILE; setsid $q relay --port ${port} </dev/null >/dev/null 2>&1 & echo $! > $RELAY_PID_FILE"
+    let script = "rm -f .sanguine/relay.pid; setsid $q relay --port ${port} </dev/null >/dev/null 2>&1 & echo $! > .sanguine/relay.pid"
     let started = run_shell(script, ".")
     if !started.ok {
         return (false, 0u64, started.output)
     }
     let pid = read_relay_pid() ?? 0u64
     if pid == 0 { return (false, 0u64, "Relay did not report a PID.".clone()) }
-    let health = run_shell("sleep 0.35 && kill -0 $pid", ".")
+    let health = run_shell("sleep 2.0 && kill -0 $pid", ".")
     if !health.ok {
-        let _ = run_shell("rm -f $RELAY_PID_FILE", ".")
+        let _ = run_shell("rm -f .sanguine/relay.pid", ".")
         return (false, 0u64, "Relay exited immediately (port ${port} may be busy).".clone())
     }
     (true, pid, "Relay listening on http://127.0.0.1:${port} (pair-gated).".clone())
@@ -390,7 +390,7 @@ pub fn start_relay(port: u16) -> (bool, u64, str) needs { std.sys.Fs, std.sys.Pr
 /// Stops a relay child by PID, waits briefly for exit, escalates if needed, and clears the PID file.
 pub fn stop_relay(pid: u64) -> bool needs { std.sys.Process } {
     if pid == 0 { return false }
-    let script = "kill $pid 2>/dev/null || true; i=0; while kill -0 $pid 2>/dev/null && [ $$i -lt 40 ]; do sleep 0.05; i=$$((i+1)); done; kill -9 $pid 2>/dev/null || true; rm -f $RELAY_PID_FILE"
+    let script = "kill $pid 2>/dev/null || true; i=0; while kill -0 $pid 2>/dev/null && [ $$i -lt 40 ]; do sleep 0.05; i=$$((i+1)); done; kill -9 $pid 2>/dev/null || true; rm -f .sanguine/relay.pid"
     let r = run_shell(script, ".")
     r.ok
 }
@@ -399,6 +399,6 @@ pub fn stop_relay(pid: u64) -> bool needs { std.sys.Process } {
 pub fn clear_stale_relay_pid() needs { std.sys.Fs, std.sys.Process } {
     let pid = read_relay_pid() ?? 0u64
     if pid > 0 && !process_alive(pid) {
-        let _ = run_shell("rm -f $RELAY_PID_FILE", ".")
+        let _ = run_shell("rm -f .sanguine/relay.pid", ".")
     }
 }
