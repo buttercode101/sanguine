@@ -1,5 +1,13 @@
 namespace sanguine
 
+/// A write request body for the relay's `/api/write.json` endpoint.
+@derive(std.Json, Eq, Show)
+pub struct WritePayload {
+    pub action: str
+    pub text: str
+    pub task: bool = false
+}
+
 /// Pair code derived from the persisted workspace identity, with a deterministic fallback for
 /// workspaces created before pair codes were stored.
 pub fn workspace_pair_code(data: WorkspaceData) -> str {
@@ -120,6 +128,7 @@ layer RelayApp: http.App needs { std.sys.Fs } {
         b.add(.Get, "/api/state.json", 3u32)?
         b.add(.Get, "/api/notes.json", 4u32)?
         b.add(.Get, "/api/files.json", 5u32)?
+        b.add(.Post, "/api/write.json", 6u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -179,6 +188,47 @@ layer RelayApp: http.App needs { std.sys.Fs } {
                 }
                 let files = std.json.encode_pretty(walk_files())
                 harden(http.Response.text(200u16, files).with_content_type("application/json; charset=utf-8"))
+            },
+            6u32 => {
+                if !authed {
+                    return harden(unauthorized_json())
+                }
+                // Parse the JSON body into a WritePayload.
+                let body_bytes: [u8] = req.body_bytes()
+                let payload = try { std.json.decode_bytes<WritePayload>(body_bytes)? } catch { _ => return harden(http.Response.text(400u16, "{\"error\":\"bad json\"}").with_content_type("application/json; charset=utf-8")) }
+                // Compute next note id (max id + 1).
+                let notes = data.notes.clone()
+                let next_id = 1u64
+                for i in 0..notes.len() {
+                    if notes[i].id >= next_id {
+                        next_id = notes[i].id + 1u64
+                    }
+                }
+                match payload.action {
+                    "note" => {
+                        notes.push(Note { id: next_id, text: payload.text.clone(), done: false, task: false })
+                    },
+                    "task" => {
+                        notes.push(Note { id: next_id, text: payload.text.clone(), done: false, task: true })
+                    },
+                    _ => return harden(http.Response.text(400u16, "{\"error\":\"unknown action\",\"hint\":\"use note or task\"}").with_content_type("application/json; charset=utf-8")),
+                }
+                // Persist and respond with the updated workspace.
+                let updated = WorkspaceData {
+                    notes: notes,
+                    active_file: data.active_file.clone(),
+                    theme_light: data.theme_light,
+                    pair_code: data.pair_code.clone(),
+                    open_files: data.open_files.clone(),
+                    history: data.history.clone(),
+                    version: WORKSPACE_VERSION,
+                }
+                let ok = save_workspace(updated)
+                if !ok {
+                    return harden(http.Response.text(500u16, "{\"error\":\"write failed\"}").with_content_type("application/json; charset=utf-8"))
+                }
+                let body = std.json.encode_pretty(updated)
+                harden(http.Response.text(200u16, body).with_content_type("application/json; charset=utf-8"))
             },
             _ => harden(http.Response.status(404u16)),
         }
