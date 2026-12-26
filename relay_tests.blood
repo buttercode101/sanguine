@@ -53,6 +53,24 @@ test "relay gates dashboard and snapshot behind the pair code" {
 
         let missing = http.call(.Get, "/nope")
         assert missing.status == 404
+
+        // Machine-readable API endpoints (agent-facing).
+        let api_denied = http.call(.Get, "/api/state.json")
+        assert api_denied.status == 401
+
+        let api_state = http.call(.Get, "/api/state.json?pair=${expected}")
+        assert api_state.status == 200
+        assert api_state.content_type.contains("application/json")
+        let decoded_state = std.json.decode<WorkspaceData>(body_text(api_state))?
+        assert decoded_state.version == WORKSPACE_VERSION
+
+        let api_notes = http.call(.Get, "/api/notes.json?pair=${expected}")
+        assert api_notes.status == 200
+        assert api_notes.content_type.contains("application/json")
+
+        let api_files = http.call(.Get, "/api/files.json?pair=${expected}")
+        assert api_files.status == 200
+        assert api_files.content_type.contains("application/json")
     }
 }
 

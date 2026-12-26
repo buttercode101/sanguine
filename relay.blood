@@ -94,6 +94,21 @@ fn harden(move r: http.Response) -> http.Response {
         .with_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
 }
 
+/// Pair-gated JSON response helpers used by the machine-readable /api endpoints.
+fn json_body(move r: http.Response, body: str) -> http.Response {
+    r.with_content_type("application/json; charset=utf-8")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Cache-Control", "no-store")
+}
+
+fn unauthorized_json() -> http.Response {
+    let body = "{\"error\":\"pair code required\",\"hint\":\"send ?pair=SANG-XXXX-XXXX-XXXX or X-Sanguine-Pair\"}\n"
+    http.Response.text(401u16, body)
+        .with_content_type("application/json; charset=utf-8")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Cache-Control", "no-store")
+}
+
 /// Tiny HTTP relay that exposes a pair-code-gated live workspace dashboard from disk. Every
 /// request re-reads `.sanguine/workspace.json`, so saved edits appear on refresh without IPC.
 /// Plain HTTP only; TLS is intentionally out of scope.
@@ -102,6 +117,9 @@ layer RelayApp: http.App needs { std.sys.Fs } {
         b.add(.Get, "/", 0u32)?
         b.add(.Get, "/snapshot.json", 1u32)?
         b.add(.Get, "/health", 2u32)?
+        b.add(.Get, "/api/state.json", 3u32)?
+        b.add(.Get, "/api/notes.json", 4u32)?
+        b.add(.Get, "/api/files.json", 5u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -136,11 +154,31 @@ layer RelayApp: http.App needs { std.sys.Fs } {
             },
             1u32 => {
                 if !authed {
-                    let body = "{\"error\":\"pair code required\",\"hint\":\"send ?pair=SANG-XXXX or X-Sanguine-Pair\"}\n"
-                    return harden(http.Response.text(401u16, body).with_content_type("application/json; charset=utf-8"))
+                    return harden(unauthorized_json())
                 }
                 let body = std.json.encode_pretty(data)
                 harden(http.Response.text(200u16, body).with_content_type("application/json; charset=utf-8"))
+            },
+            3u32 => {
+                if !authed {
+                    return harden(unauthorized_json())
+                }
+                let body = std.json.encode_pretty(data)
+                harden(http.Response.text(200u16, body).with_content_type("application/json; charset=utf-8"))
+            },
+            4u32 => {
+                if !authed {
+                    return harden(unauthorized_json())
+                }
+                let notes = std.json.encode_pretty(data.notes)
+                harden(http.Response.text(200u16, notes).with_content_type("application/json; charset=utf-8"))
+            },
+            5u32 => {
+                if !authed {
+                    return harden(unauthorized_json())
+                }
+                let files = std.json.encode_pretty(walk_files())
+                harden(http.Response.text(200u16, files).with_content_type("application/json; charset=utf-8"))
             },
             _ => harden(http.Response.status(404u16)),
         }

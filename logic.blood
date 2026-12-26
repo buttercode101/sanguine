@@ -177,6 +177,12 @@ pub fn plan(raw: str) -> Intent {
     if has_prefix(s, "/done ") {
         return make(.Done, after_prefix(s, "/done "), "Complete task")
     }
+    if has_prefix(s, "/git ") {
+        return make(.Run, after_prefix(s, "/git "), "Run git command")
+    }
+    if has_prefix(s, "git ") {
+        return make(.Run, s, "Run git command")
+    }
     if has_prefix(s, "/mode ") {
         return make(.Mode, after_prefix(s, "/mode "), "Switch workspace")
     }
