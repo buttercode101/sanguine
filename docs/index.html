@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Sanguine - Local Terminal, Editor, Notes & Relay</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --fg: #e0e0e0;
+      --accent: #ff5d6c;
+      --accent-dark: #ff3d5b;
+      --accent-light: #ff8a9a;
+      --border: #2d3748;
+      --code-bg: #1a202c;
+      --card-bg: #1e293b;
+      --card-border: #334155;
+    }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+      background: var(--bg);
+      color: var(--fg);
+      line-height: 1.6;
+    }
+    .container {
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 2rem;
+    }
+    header {
+      text-align: center;
+      margin-bottom: 3rem;
+    }
+    h1 {
+      font-size: 3.5rem;
+      color: var(--accent);
+      margin: 0;
+      letter-spacing: -1px;
+    }
+    .subtitle {
+      font-size: 1.2rem;
+      color: #94a3b8;
+      margin-top: 0.5rem;
+    }
+    .hero {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      margin-bottom: 3rem;
+    }
+    .hero h2 {
+      font-size: 2rem;
+      color: var(--accent);
+      margin: 0.5rem 0;
+    }
+    .hero p {
+      max-width: 800px;
+      text-align: center;
+      color: #e2e8f0;
+      line-height: 1.6;
+    }
+    .features {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+      gap: 2rem;
+      margin-bottom: 3rem;
+    }
+    .feature {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.5rem;
+      transition: all 0.3s ease;
+    }
+    .feature:hover {
+      transform: translateY(-3px);
+      box-shadow: 0 10px 20px rgba(0,0,0,0.2);
+    }
+    .feature h3 {
+      color: var(--accent);
+      margin-top: 0;
+      margin-bottom: 1rem;
+    }
+    .feature ul {
+      padding-left: 1.5rem;
+    }
+    .keyboard-shortcuts {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.5rem;
+      margin-bottom: 3rem;
+    }
+    .keyboard-shortcuts h3 {
+      color: var(--accent);
+      margin-bottom: 1rem;
+    }
+    .shortcuts-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 1rem;
+    }
+    .shortcut-row {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      padding: 0.5rem 0;
+    }
+    .shortcut-row span {
+      font-family: monospace;
+      color: var(--accent);
+    }
+    .footer {
+      text-align: center;
+      color: #94a3b8;
+      margin-top: 3rem;
+      padding-top: 3rem;
+      border-top: 1px solid var(--border);
+    }
+    .comparison {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+      gap: 2rem;
+      margin-bottom: 3rem;
+    }
+    .comparison-item {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.5rem;
+      transition: all 0.3s ease;
+    }
+    .comparison-item:hover {
+      transform: translateY(-3px);
+      box-shadow: 0 10px 20px rgba(0,0,0,0.1);
+    }
+    .comparison-item h3 {
+      color: var(--accent);
+      margin-top: 0;
+      margin-bottom: 1rem;
+    }
+    .footer a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+    .footer a:hover {
+      text-decoration: underline;
+    }
+    @media (max-width: 768px) {
+      header {
+        margin-bottom: 2rem;
+      }
+      .features {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>Sanguine</h1>
+      <p class="subtitle">A Local Terminal, Editor, Notes & Relay Workspace</p>
+    </header>
+
+    <div class="hero">
+      <h2>Power Your Terminal</h1>
+      <p>A unified workspace that combines the best of editors, terminals, notes, and remote sharing — all controlled with keyboard shortcuts. No cloud services, no remote access, just pure local productivity.</p>
+    </div>
+
+    <div class="features">
+      <div class="feature">
+        <h3>Multi-Buffer Editor</h3>
+        <ul>
+          <li>Open multiple files simultaneously</li>
+          <li>Syntax highlighting for 30+ languages</li>
+          <li>Line numbers, gutter indicators</li>
+          <li>Auto-indent on Enter</li>
+          <li>Word-wise cursor movement (Ctrl+Left/Right)</li>
+        </ul>
+      </div>
+      <div class="feature">
+        <h3>Terminal</h3>
+        <ul>
+          <li>Run commands in workspace directory</li>
+          <li>120s timeout protection</li>
+          <li>Command history recall (Up/Down)</li>
+          <li>Clipboard integration</li>
+          <li>Output history with scrollback</li>
+        </ul>
+      </div>
+      <div class="feature">
+        <h3>Notes & Tasks</h3>
+        <ul>
+          <li>Capture notes with /note <text></li>
+          <li>Add tasks with /todo <text></li>
+          <li>Toggle completion with /done <id></li>
+          <li>Persistent state in .sanguine/workspace.json</li>
+          <li>Fuzzy search & navigation</li>
+        </ul>
+      </div>
+      <div class="feature">
+        <h3>Remote Relay</h3>
+        <ul>
+          <li>Pair-code gated HTTP dashboard</li>
+          <li>Live preview of active file</li>
+          <li>JSON snapshot of workspace state</li>
+          <li>Health check endpoint</li>
+          <li>All traffic encrypted in transit (TLS not included)</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="keyboard-shortcuts">
+      <h3>Keyboard Shortcuts</h3>
+      <div class="shortcuts-grid">
+        <div class="shortcut-row">
+          <span>Ctrl+1</span>
+          <span>Editor</span>
+        </div>
+        <div class="shortcut-row">
+          <span>Ctrl+2</span>
+          <span>Terminal</span>
+        </div>
+        <div class="shortcut-row">
+          <span>Ctrl+3</span>
+          <span>Notes</span>
+        </div>
+        <div class="shortcut-row">
+          <span>Ctrl+4</span>
+          <span>Relay</span>
+        </div>
+        <div class="shortcut-row">
+          <span>Tab</span>
+          <span>Focus</span>
+        </div>
+        <div class="shortcut-row">
+          <span>Esc</span>
+          <span>Clear/Close</span>
+        </div>
+        <div class="shortcut-row">
+          <span>Ctrl+S</span>
+          <span>Save</span>
+        </div>
+        <div class="shortcut-row">
+          <span>Ctrl+Z/Ctrl+Y</span>
+          <span>Undo/Redo</span>
+        </div>
+        <div class="shortcut-row">
+          <span>F1</span>
+          <span>Help</span>
+        </div>
+        <div class="shortcut-row">
+          <span>Ctrl+P / F2</span>
+          <span>Palette</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="comparison">
+      <div class="comparison-item">
+        <h3>Zed</h3>
+        <p>Powerful editor with multi-cursor support, but requires cloud sync for collaboration. Limited TUI customization.</p>
+      </div>
+      <div class="comparison-item">
+        <h3>Alacritty</h3>
+        <p>Fast terminal emulator, but lacks editor, notes, and relay features. No built-in file management.</p>
+      </div>
+      <div class="comparison-item">
+        <h3>Warp</h3>
+        <p>Modern terminal with integrated editor, but closed-source and requires internet for many features. Not fully local.</p>
+      </div>
+      <div class="comparison-item">
+        <h3>RustDesk</h3>
+        <p>Remote desktop solution, not a local workspace. Requires internet and server infrastructure.</p>
+      </div>
+      <div class="comparison-item">
+        <h3>AppFlowy</h3>
+        <p>Notion-like workspace, but heavy, cloud-dependent, and not optimized for terminal/editor workflows.</p>
+      </div>
+    </div>
+
+    <div class="footer">
+      <p>Sanguine is built with <strong>Blood</strong> - a local language for building terminal applications. It compiles to native binaries on Linux aarch64.</p>
+      <p>Visit <a href="https://github.com/buttercode101/sanguine" target="_blank">GitHub</a> for code, documentation, and downloads.</p>
+    </div>
+  </div>
+</body>
+</html>
