@@ -1,0 +1,49 @@
+namespace sanguine
+
+test "line bounds and cursor position" {
+    let text = "alpha\nbeta\ngamma"
+    assert line_count(text) == 3
+    assert line_bounds(text, 0u64) == (0u64, 5u64)
+    assert line_bounds(text, 1u64) == (6u64, 10u64)
+    assert line_bounds(text, 2u64) == (11u64, 16u64)
+    assert cursor_line(text, 8u64) == 1u64
+    assert cursor_col(text, 8u64) == 2u64
+    assert line_count("") == 1
+}
+
+test "insert, backspace, and delete splice text" {
+    let one = insert_text("hello", 5u64, " world")
+    assert one == "hello world"
+    let two = insert_text("hello", 0u64, "> ")
+    assert two == "> hello"
+    let (three, at) = remove_before("abc", 3u64)
+    assert three == "ab"
+    assert at == 2u64
+    let four = remove_at("abc", 1u64)
+    assert four == "ac"
+    let (five, at5) = remove_before("aé", "aé".len())
+    assert five == "a"
+    assert at5 == 1u64
+}
+
+test "vertical movement preserves column" {
+    let text = "abcd\nxy\nabcdef"
+    let at = move_down(text, 2u64)
+    assert at == 7u64 // start of line 1 is 5, col 2 -> 7
+    let at2 = move_up(text, at)
+    assert at2 == 2u64
+    let at3 = move_down(text, 1u64)
+    assert cursor_line(text, at3) == 1u64
+    assert cursor_col(text, at3) == 1u64
+}
+
+test "split lines and language detection" {
+    let lines = split_lines("a\nbb\n")
+    assert lines.len() == 3
+    assert lines[0] == "a"
+    assert lines[1] == "bb"
+    assert lines[2] == ""
+    assert language_for("main.blood") == "blood"
+    assert language_for("src/app.py") == "python"
+    assert language_for("README") == "plain"
+}

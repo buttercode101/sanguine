@@ -1,0 +1,197 @@
+namespace sanguine
+
+pub struct FileLoad {
+    pub ok: bool
+    pub text: str
+    pub message: str
+}
+
+pub struct FileSave {
+    pub ok: bool
+    pub message: str
+}
+
+pub struct ShellResult {
+    pub ok: bool
+    pub output: str
+    pub exit_code: i64
+    pub elapsed_ms: u64
+}
+
+/// Lists one directory as Sanguine's sidebar model. Unreadable directories become an empty list.
+pub fn list_dir(dir: str) -> Vec<FileEntry> needs { std.sys.Fs } {
+    let out = Vec.with_capacity<FileEntry>(24)
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return out }
+    for entry in entries {
+        let kind: EntryKind = if entry.kind is .Dir { .Dir } else { .File }
+        if entry.name == ".sanguine" { continue }
+        out.push(FileEntry { name: entry.name.clone(), kind })
+    }
+    out
+}
+
+pub fn load_file(path: str) -> FileLoad needs { std.sys.Fs } {
+    if path.len() == 0 {
+        return FileLoad { ok: false, text: "", message: "No file selected. Use /open <path> or /new <path>." }
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return FileLoad { ok: false, text: "", message: "Could not read $path as UTF-8 text." } }
+    FileLoad { ok: true, text, message: "Opened $path" }
+}
+
+pub fn save_file(path: str, text: str) -> FileSave needs { std.sys.Fs } {
+    if path.len() == 0 {
+        return FileSave { ok: false, message: "No file selected to save." }
+    }
+    let parent = std.path.parent(path) ?? "."
+    let saved = try {
+        if parent.len() > 0 && parent != "." && parent != "/" {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+        std.sys.write_text(path, text)?
+        true
+    } catch {
+        _ => false
+    }
+    if saved {
+        FileSave { ok: true, message: "Saved $path" }
+    } else {
+        FileSave { ok: false, message: "Could not save $path" }
+    }
+}
+
+/// Runs a shell command in `cwd` and captures stdout, stderr, status, and elapsed milliseconds.
+pub fn run_shell(command: str, cwd: str) -> ShellResult needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, command)
+    if cwd.len() > 0 {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    let got: Option<std.sys.Output> = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { _ => Option.None }
+    let out = match got {
+        .Some(value) => value,
+        .None => return ShellResult { ok: false, output: "Could not start shell process.", exit_code: -1, elapsed_ms: 0 },
+    }
+    let code = match out.status {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => -number.to_i64(),
+        .Unknown => -1,
+    }
+    let ok = code == 0
+    let body = std.text.with_capacity(out.stdout.len() + out.stderr.len() + 64)
+    std.text.push(mut body, out.stdout)
+    if out.stderr.len() > 0 {
+        if body.len() > 0 && !body.ends_with("\n") {
+            std.text.push(mut body, "\n")
+        }
+        std.text.push(mut body, out.stderr)
+    }
+    if body.len() == 0 {
+        if out.timed_out {
+            std.text.push(mut body, "Command timed out (${out.elapsed_ms} ms).")
+        } else {
+            std.text.push(mut body, "(no output, exit $code, ${out.elapsed_ms} ms)")
+        }
+    }
+    ShellResult { ok, output: body, exit_code: code, elapsed_ms: out.elapsed_ms }
+}
+
+/// Renders the workspace as a portable HTML snapshot for the relay page / offline handoff.
+pub fn relay_html(data: WorkspaceData, active_file: str, pair_code: str) -> str {
+    let out = std.text.with_capacity(4096)
+    std.text.push(mut out, "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Sanguine Relay</title><style>body{margin:0;background:#0b0d12;color:#e7ecf3;font:15px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}header{padding:20px 28px;background:#121724;border-bottom:1px solid #263149}h1{margin:0;font-size:20px;letter-spacing:.08em;color:#ff5d6c}main{max-width:880px;margin:0 auto;padding:24px}.card{background:#121724;border:1px solid #263149;border-radius:12px;padding:18px 20px;margin:14px 0}.tag{color:#7ee787}.todo{color:#ffd166}.done{color:#5b6475;text-decoration:line-through}code{color:#8ab4ff}footer{color:#77839b;padding:20px 28px}</style></head><body><header><h1>SANGUINE RELAY</h1><div>Live workspace snapshot &middot; pair code <code>")
+    std.text.push(mut out, pair_code)
+    std.text.push(mut out, "</code></div></header><main><div class=\"card\"><b>Active file</b><br><code>")
+    std.text.push(mut out, active_file)
+    std.text.push(mut out, "</code></div><div class=\"card\"><b>Notes</b>")
+    let n = data.notes.len()
+    if n == 0 { std.text.push(mut out, "<p>No notes yet.</p>") }
+    for i in 0..n {
+        let item = data.notes[i]
+        if item.done {
+            std.text.push(mut out, "<p class=\"done\">")
+        } else {
+            std.text.push(mut out, "<p class=\"todo\">")
+        }
+        std.text.push(mut out, "#${item.id} ")
+        push_html_escaped(mut out, item.text)
+        std.text.push(mut out, "</p>")
+    }
+    std.text.push(mut out, "</div></main><footer>Generated locally by Sanguine. No cloud dependency.</footer></body></html>")
+    out
+}
+
+/// Minimal HTML escaping for relay output; keeps page structure intact for arbitrary note text.
+pub fn push_html_escaped(mut out: str, text: str) {
+    let bs: [u8] = text
+    for i in 0..bs.len() {
+        let c = bs[i]
+        if c == '&' { std.text.push(mut out, "&amp;") }
+        else if c == '<' { std.text.push(mut out, "&lt;") }
+        else if c == '>' { std.text.push(mut out, "&gt;") }
+        else if c == '"' { std.text.push(mut out, "&quot;") }
+        else { std.text.push(mut out, text[i..i + 1]) }
+    }
+}
+
+/// POSIX single-quote escaping for spawning our own binary from a shell one-liner.
+pub fn shell_quote(s: str) -> str {
+    if s.len() == 0 { return "''" }
+    let out = std.text.with_capacity(s.len() + 8)
+    std.text.push(mut out, "'")
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        if bs[i] == '\'' {
+            std.text.push(mut out, "'\\''")
+        } else {
+            std.text.push(mut out, s[i..i + 1])
+        }
+    }
+    std.text.push(mut out, "'")
+    out
+}
+
+pub const RELAY_PID_FILE: str = ".sanguine/relay.pid"
+
+/// Reads a previously recorded relay PID, if the file holds one.
+pub fn read_relay_pid() -> Option<u64> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(RELAY_PID_FILE)? } catch { _ => return Option.None }
+    parse_task_id(raw.trim())
+}
+
+/// Whether a process with `pid` is still alive (`kill -0`).
+pub fn process_alive(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0 { return false }
+    let r = run_shell("kill -0 $pid 2>/dev/null", ".")
+    r.ok
+}
+
+/// Starts the detached HTTP relay child process and records its PID. Returns (ok, pid, detail).
+pub fn start_relay(port: u16) -> (bool, u64, str) needs { std.sys.Fs, std.sys.Process } {
+    let made = try {
+        std.sys.Fs.make_dir_all(WORKSPACE_DIR)?
+        true
+    } catch { _ => false }
+    if !made { return (false, 0u64, "Could not create .sanguine directory.".clone()) }
+    let exe = try { std.sys.Process.self_path()? } catch { _ => "sanguine".clone() }
+    let q = shell_quote(exe)
+    let script = "setsid $q relay --port ${port} >/dev/null 2>&1 & echo $! > $RELAY_PID_FILE"
+    let started = run_shell(script, ".")
+    if !started.ok {
+        return (false, 0u64, started.output)
+    }
+    let pid = read_relay_pid() ?? 0u64
+    if pid == 0 { return (false, 0u64, "Relay did not report a PID.".clone()) }
+    let health = run_shell("sleep 0.25 && kill -0 $pid", ".")
+    if !health.ok {
+        return (false, 0u64, "Relay exited immediately (port ${port} may be busy).".clone())
+    }
+    (true, pid, "Relay listening on http://127.0.0.1:${port}".clone())
+}
+
+/// Stops a relay child by PID and returns whether it was signalled.
+pub fn stop_relay(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0 { return false }
+    let r = run_shell("kill $pid 2>/dev/null || true", ".")
+    r.ok
+}

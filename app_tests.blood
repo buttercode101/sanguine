@@ -1,0 +1,145 @@
+namespace sanguine
+
+fn sample_state() -> AppState {
+    let notes = Vec.new<Note>()
+    notes.push(Note { id: 1u64, text: "Ship the relay prototype".clone(), done: false, task: true })
+    notes.push(Note { id: 2u64, text: "Read design notes".clone(), done: true, task: false })
+    let files = Vec.new<FileEntry>()
+    files.push(FileEntry { name: "main.blood".clone(), kind: .File })
+    files.push(FileEntry { name: "logic.blood".clone(), kind: .File })
+    files.push(FileEntry { name: "tools".clone(), kind: .Dir })
+    AppState {
+        cwd: "/root/work/sanguine".clone(),
+        files,
+        mode: .Editor,
+        focus: .Editor,
+        active_file: "main.blood".clone(),
+        editor_text: "namespace demo\n\npub fn main() -> u8 {\n    0u8\n}\n".clone(),
+        editor_cursor: 0u64,
+        editor_dirty: false,
+        editor_scroll: 0u64,
+        input: tui.TextInputState.single_line(),
+        history: Vec.new(),
+        terminal_log: Vec.new(),
+        terminal_scroll: 0u64,
+        data: WorkspaceData { notes, active_file: "main.blood".clone(), theme_light: false },
+        relay_running: false,
+        relay_port: 8787u16,
+        relay_pid: 0u64,
+        pair_code: "SANG-4242".clone(),
+        status: "Ready".clone(),
+        status_ok: true,
+        show_help: false,
+    }
+}
+
+fn key_event(code: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS, key: 0u32, us_key: Option.None }
+}
+
+test "editor workspace renders all main regions" {
+    let state = sample_state()
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(100u16, 30u16)
+    app.draw { mut v => draw(state, mut v) }
+    assert app.contains("SANGUINE")
+    assert app.contains("FILES")
+    assert app.contains("EDITOR")
+    assert app.contains("main.blood")
+    assert app.contains("namespace demo")
+    assert app.contains("BOARD")
+    assert app.contains("SANG-4242")
+    assert app.contains("relay off")
+}
+
+test "terminal, notes, relay and help panes render" {
+    let state = sample_state()
+    state.mode = .Notes
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(100u16, 32u16)
+    app.draw { mut v => draw(state, mut v) }
+    assert app.contains("NOTES & TASKS")
+    assert app.contains("Ship the relay prototype")
+    assert app.contains("[ ]")
+    assert app.contains("[-]")
+
+    state.mode = .Terminal
+    state.terminal_log.push(CommandRecord { command: "echo hi".clone(), output: "hi\n".clone(), ok: true })
+    app.draw { mut v => draw(state, mut v) }
+    assert app.contains("TERMINAL")
+    assert app.contains("echo hi")
+
+    state.mode = .Relay
+    state.relay_running = true
+    state.relay_port = 8787u16
+    state.relay_pid = 123u64
+    app.draw { mut v => draw(state, mut v) }
+    assert app.contains("REMOTE RELAY")
+    assert app.contains("http://127.0.0.1:8787/")
+    assert app.contains("LIVE")
+
+    state.show_help = true
+    app.draw { mut v => draw(state, mut v) }
+    assert app.contains("SANGUINE COMMAND REFERENCE")
+}
+
+test "command bar types and opens help" {
+    provide { std.sys.Host } {
+        let state = sample_state()
+        state.mode = .Terminal
+        state.focus = .Command
+        let rx: [u8] = [0u8; 1]
+        let keys: [u32; 4] = ['h', 'e', 'l', 'p']
+        for i in 0..4u64 {
+            let _ = on_event(mut state, key_event(keys[i], 0u8), rx)
+        }
+        let _ = on_event(mut state, key_event(terminal.KEY_ENTER, 0u8), rx)
+        assert state.show_help
+        let _ = on_event(mut state, key_event(terminal.KEY_ESCAPE, 0u8), rx)
+        assert !state.show_help
+    }
+}
+
+test "editor keys insert newline and move focus" {
+    provide { std.sys.Host } {
+        let state = sample_state()
+        state.editor_text = "".clone()
+        state.editor_cursor = 0u64
+        state.mode = .Editor
+        state.focus = .Editor
+        let rx: [u8] = [0u8; 1]
+        let _ = on_event(mut state, key_event('a', 0u8), rx)
+        let _ = on_event(mut state, key_event('b', 0u8), rx)
+        let _ = on_event(mut state, key_event(terminal.KEY_ENTER, 0u8), rx)
+        let _ = on_event(mut state, key_event('c', 0u8), rx)
+        assert state.editor_text == "ab\nc"
+        assert state.editor_cursor == 4u64
+        assert state.editor_dirty
+        let _ = on_event(mut state, key_event(terminal.KEY_BACKSPACE, 0u8), rx)
+        assert state.editor_text == "ab\n"
+        let _ = on_event(mut state, key_event(terminal.KEY_TAB, 0u8), rx)
+        assert state.focus is .Command
+        let _ = on_event(mut state, key_event(terminal.KEY_TAB, 0u8), rx)
+        assert state.focus is .Editor
+    }
+}
+
+test "natural language switches workspace without shell side effects" {
+    provide { std.sys.Host } {
+        let state = sample_state()
+        handle_command(mut state, "open notes")
+        assert state.mode is .Notes
+        handle_command(mut state, "open relay")
+        assert state.mode is .Relay
+        handle_command(mut state, "open editor")
+        assert state.mode is .Editor
+        assert state.focus is .Editor
+    }
+}
+
+test "theme toggle renders light theme without errors" {
+    let state = sample_state()
+    state.data.theme_light = true
+    let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(100u16, 30u16)
+    app.draw { mut v => draw(state, mut v) }
+    assert app.contains("SANGUINE")
+    assert app.contains("theme light")
+}

@@ -1,0 +1,31 @@
+namespace sanguine
+
+pub const WORKSPACE_DIR: str = ".sanguine"
+pub const WORKSPACE_FILE: str = ".sanguine/workspace.json"
+
+pub fn empty_workspace() -> WorkspaceData {
+    WorkspaceData { notes: Vec.new(), active_file: "", theme_light: false }
+}
+
+/// Loads the persisted workspace, falling back to an empty board when no valid file exists.
+pub fn load_workspace() -> WorkspaceData needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(WORKSPACE_FILE)? } catch { _ => "" }
+    if text.len() == 0 { return empty_workspace() }
+    let loaded: Option<WorkspaceData> = try { .Some(std.json.decode<WorkspaceData>(text)?) } catch { _ => .None }
+    match loaded {
+        .Some(data) => data,
+        .None => empty_workspace(),
+    }
+}
+
+/// Persists the workspace board atomically through `std.sys.Fs.write`.
+pub fn save_workspace(data: WorkspaceData) -> bool needs { std.sys.Fs } {
+    let body = std.json.encode_pretty(data)
+    try {
+        std.sys.Fs.make_dir_all(WORKSPACE_DIR)?
+        std.sys.write_text(WORKSPACE_FILE, body)?
+        true
+    } catch {
+        _ => false
+    }
+}

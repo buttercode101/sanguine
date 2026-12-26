@@ -1,0 +1,18 @@
+Package {
+    name: "sanguine"
+    version: "0.1.0"
+    entry: "sanguine.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "syntax", source: .Blood },
+        Dep { name: "fuzzy", source: .Blood },
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+    ]
+    grants: [
+        Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true },
+        Grant { via: ["http", "schedule"], caps: [.Clock] },
+        Grant { via: ["http", "tls"], caps: [.Fs] },
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] },
+    ]
+}

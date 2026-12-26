@@ -1,0 +1,41 @@
+namespace sanguine
+
+/// Pair code derived from the active document, shared by the TUI header and relay server.
+pub fn workspace_pair_code(data: WorkspaceData) -> str {
+    if data.active_file.len() > 0 {
+        derive_pair_code(data.active_file)
+    } else {
+        derive_pair_code("sanguine-workspace")
+    }
+}
+
+/// Tiny HTTP relay that exposes a live, read-only workspace dashboard from disk. Because every
+/// request re-reads `.sanguine/workspace.json`, edits saved in the TUI show up on refresh without
+/// any shared-memory channel between processes. Plain HTTP only; TLS is intentionally out of scope.
+layer RelayApp: http.App needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0u32)?
+        b.add(.Get, "/snapshot.json", 1u32)?
+        b.add(.Get, "/health", 2u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) {
+            return answer
+        }
+        match req.route_id {
+            0u32 => {
+                let data = load_workspace()
+                let page = relay_html(data, data.active_file, workspace_pair_code(data))
+                http.Response.text(200u16, page).with_content_type("text/html; charset=utf-8")
+            },
+            1u32 => {
+                let data = load_workspace()
+                let body = std.json.encode_pretty(data)
+                http.Response.text(200u16, body).with_content_type("application/json; charset=utf-8")
+            },
+            2u32 => http.Response.text(200u16, "ok\n"),
+            _ => http.Response.status(404u16),
+        }
+    }
+}

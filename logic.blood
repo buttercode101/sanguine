@@ -1,0 +1,359 @@
+/// Pure product logic for Sanguine: a local intent planner that turns plain language or slash
+/// commands into concrete workspace actions, without calling any external service.
+namespace sanguine
+
+@derive(Copy, Eq, Show)
+pub enum IntentKind {
+    Help,
+    Run,
+    Open,
+    NewFile,
+    Save,
+    Note,
+    Task,
+    Done,
+    Mode,
+    Share,
+    Pair,
+    Theme,
+    Chat,
+}
+
+@derive(Eq, Show)
+pub struct Intent {
+    pub kind: IntentKind,
+    pub arg: str,
+    pub label: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    Editor,
+    Terminal,
+    Notes,
+    Relay,
+}
+
+@derive(Copy, Eq, Show)
+pub enum EntryKind {
+    File,
+    Dir,
+}
+
+@derive(Eq, Show)
+pub struct FileEntry {
+    pub name: str,
+    pub kind: EntryKind,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Note {
+    pub id: u64,
+    pub text: str
+    pub done: bool
+    pub task: bool = false
+}
+
+@derive(Eq, Show)
+pub struct CommandRecord {
+    pub command: str,
+    pub output: str,
+    pub ok: bool,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WorkspaceData {
+    pub notes: Vec<Note>
+    pub active_file: str
+    pub theme_light: bool = false
+}
+
+/// Joins two display strings without relying on `+` (Blood strings are immutable buffers).
+pub fn concat(a: str, b: str) -> str {
+    let out = std.text.with_capacity(a.len() + b.len())
+    std.text.push(mut out, a)
+    std.text.push(mut out, b)
+    out
+}
+
+pub fn trim(s: str) -> str { s.trim() }
+
+fn has_prefix(s: str, prefix: str) -> bool {
+    s.len() >= prefix.len() && s[0..prefix.len()] == prefix
+}
+
+fn after_prefix(s: str, prefix: str) -> str {
+    let n = prefix.len()
+    if has_prefix(s, prefix) {
+        s[n..].trim()
+    } else {
+        s
+    }
+}
+
+fn make(kind: IntentKind, arg: str, label: str) -> Intent {
+    Intent { kind, arg: arg.clone(), label: label.clone() }
+}
+
+fn starts_as_shell(s: str) -> bool {
+    let at = s.find(" ") ?? s.len()
+    let first = if at < s.len() { s[0..at] } else { s }
+    first == "ls" || first == "pwd" || first == "cat" || first == "echo"
+        || first == "git" || first == "blood" || first == "cargo" || first == "npm"
+        || first == "python" || first == "python3" || first == "node" || first == "sh"
+        || first == "grep" || first == "find" || first == "curl" || first == "make"
+        || first == "clang" || first == "uname" || first == "whoami" || first == "date"
+        || first == "df" || first == "ps" || first == "env" || first == "wc"
+        || first == "head" || first == "tail" || first == "touch" || first == "mkdir"
+}
+
+/// Plans one command-bar entry. Resolution order is intentional: explicit slash commands win,
+/// then natural-language aliases, then direct shell-looking input, then a local chat answer.
+pub fn plan(raw: str) -> Intent {
+    let s = raw.trim()
+    if s.len() == 0 {
+        return make(.Help, "", "Ready")
+    }
+    if has_prefix(s, "!") && s.len() > 1 {
+        return make(.Run, s[1..].trim(), "Run shell command")
+    }
+    if s == "/help" || s == "help" || s == "?" {
+        return make(.Help, "", "Command help")
+    }
+    if has_prefix(s, "/term ") {
+        return make(.Run, after_prefix(s, "/term "), "Run shell command")
+    }
+    if has_prefix(s, "/run ") {
+        return make(.Run, after_prefix(s, "/run "), "Run shell command")
+    }
+    if has_prefix(s, "/sh ") {
+        return make(.Run, after_prefix(s, "/sh "), "Run shell command")
+    }
+    if has_prefix(s, "/open ") {
+        return make(.Open, after_prefix(s, "/open "), "Open file")
+    }
+    if has_prefix(s, "/edit ") {
+        return make(.Open, after_prefix(s, "/edit "), "Open file")
+    }
+    if has_prefix(s, "/new ") {
+        return make(.NewFile, after_prefix(s, "/new "), "New file")
+    }
+    if s == "/save" || s == "save" {
+        return make(.Save, "", "Save file")
+    }
+    if has_prefix(s, "/note ") {
+        return make(.Note, after_prefix(s, "/note "), "Capture note")
+    }
+    if has_prefix(s, "/remember ") {
+        return make(.Note, after_prefix(s, "/remember "), "Capture note")
+    }
+    if has_prefix(s, "remember ") {
+        return make(.Note, after_prefix(s, "remember "), "Capture note")
+    }
+    if has_prefix(s, "note ") {
+        return make(.Note, after_prefix(s, "note "), "Capture note")
+    }
+    if has_prefix(s, "/todo ") {
+        return make(.Task, after_prefix(s, "/todo "), "Add task")
+    }
+    if has_prefix(s, "/task ") {
+        return make(.Task, after_prefix(s, "/task "), "Add task")
+    }
+    if has_prefix(s, "add task ") {
+        return make(.Task, after_prefix(s, "add task "), "Add task")
+    }
+    if has_prefix(s, "todo ") {
+        return make(.Task, after_prefix(s, "todo "), "Add task")
+    }
+    if has_prefix(s, "/done ") {
+        return make(.Done, after_prefix(s, "/done "), "Complete task")
+    }
+    if has_prefix(s, "/mode ") {
+        return make(.Mode, after_prefix(s, "/mode "), "Switch workspace")
+    }
+    if has_prefix(s, "/share") {
+        return make(.Share, "", "Toggle remote relay")
+    }
+    if has_prefix(s, "/pair ") {
+        return make(.Pair, after_prefix(s, "/pair "), "Pair remote client")
+    }
+    if s == "/theme" || s == "toggle theme" {
+        return make(.Theme, "", "Toggle theme")
+    }
+
+    // Natural language to concrete workspaces.
+    if s == "show files" || s == "list files" || s == "what files are here" {
+        return make(.Run, "ls -la", "List files")
+    }
+    if s == "where am i" || s == "current directory" {
+        return make(.Run, "pwd", "Current directory")
+    }
+    if s == "git status" || s == "show git status" || s == "what changed" {
+        return make(.Run, "git status", "Git status")
+    }
+    if s == "run tests" || s == "test everything" || s == "run the tests" {
+        return make(.Run, "blood test", "Run tests")
+    }
+    if s == "date" || s == "what time is it" || s == "current time" {
+        return make(.Run, "date", "Current time")
+    }
+    if s == "disk space" || s == "how much disk" {
+        return make(.Run, "df -h .", "Disk usage")
+    }
+    if s == "processes" || s == "show processes" {
+        return make(.Run, "ps aux | head -20", "Running processes")
+    }
+    if s == "open notes" || s == "show notes" || s == "go to notes" {
+        return make(.Mode, "notes", "Open notes")
+    }
+    if s == "open editor" || s == "go to editor" || s == "open code" {
+        return make(.Mode, "editor", "Open editor")
+    }
+    if s == "open terminal" || s == "go to terminal" || s == "open shell" {
+        return make(.Mode, "terminal", "Open terminal")
+    }
+    if s == "open relay" || s == "share my workspace" || s == "go to relay" {
+        return make(.Mode, "relay", "Open relay")
+    }
+    if starts_as_shell(s) {
+        return make(.Run, s, "Run shell command")
+    }
+    make(.Chat, s, "Ask Sanguine")
+}
+
+/// A deterministic local assistant reply. This is intentionally transparent: Sanguine explains
+/// what it can do locally instead of pretending to contact a cloud model.
+pub fn answer(question: str) -> str {
+    let q = question.trim()
+    if q.len() == 0 {
+        return "Ask me to run something, open a file, remember a note, or add a task."
+    }
+    if q.contains("who") || q.contains("what are you") {
+        return "I am Sanguine: a local terminal, editor, notes board, and relay in one workspace."
+    }
+    if q.contains("share") || q.contains("remote") || q.contains("pair") {
+        return "Run /share to start the relay. It serves a live browser dashboard and a JSON snapshot from this machine."
+    }
+    if q.contains("note") || q.contains("remember") {
+        return "Use /note <text> to capture a note, or /todo <text> to add a task."
+    }
+    if q.contains("test") {
+        return "Use /term blood test or simply type 'run tests'."
+    }
+    if q.contains("help") || q.contains("how") {
+        return "Try: show files, run tests, /open README.md, /todo ship it, /share, /mode notes."
+    }
+    "I only plan local actions. Try 'show files', 'run tests', /open <path>, /note <text>, or /help."
+}
+
+/// Parses a task selector such as "2" or "#2" into a 1-based id.
+pub fn parse_task_id(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    let digits = if has_prefix(s, "#") && s.len() > 1 { s[1..].clone() } else { s.clone() }
+    let bs: [u8] = digits
+    if bs.len() == 0 { return .None }
+    let acc = 0u64
+    for i in 0..bs.len() {
+        let c = bs[i]
+        if c < '0' || c > '9' { return .None }
+        if acc > (std.u64.MAX - 9u64) / 10u64 { return .None }
+        acc = acc * 10u64 + (c - '0').to_u64()
+    }
+    .Some(acc)
+}
+
+/// Returns the mode name shown in the tab strip.
+pub fn mode_name(mode: Mode) -> str {
+    match mode {
+        .Editor => "Editor",
+        .Terminal => "Terminal",
+        .Notes => "Notes",
+        .Relay => "Relay",
+    }
+}
+
+pub fn mode_key(mode: Mode) -> str {
+    match mode {
+        .Editor => "editor",
+        .Terminal => "terminal",
+        .Notes => "notes",
+        .Relay => "relay",
+    }
+}
+
+pub fn mode_from_name(raw: str) -> Option<Mode> {
+    let s = raw.trim()
+    if s == "editor" || s == "code" { .Some(.Editor) }
+    else if s == "terminal" || s == "term" || s == "shell" { .Some(.Terminal) }
+    else if s == "notes" || s == "note" || s == "tasks" { .Some(.Notes) }
+    else if s == "relay" || s == "share" || s == "remote" { .Some(.Relay) }
+    else { .None }
+}
+
+/// Counts completed tasks for status summaries.
+pub fn done_count(notes: Vec<Note>) -> u64 {
+    let n = 0u64
+    for item in notes {
+        if item.done { n += 1 }
+    }
+    n
+}
+
+pub fn task_count(notes: Vec<Note>) -> u64 {
+    let n = 0u64
+    for item in notes {
+        if item.task { n += 1 }
+    }
+    n
+}
+
+pub fn next_note_id(notes: Vec<Note>) -> u64 {
+    let max = 0u64
+    for item in notes {
+        if item.id > max { max = item.id }
+    }
+    max + 1u64
+}
+
+/// Toggles the done flag on the item with `id`; returns true when an item changed.
+pub fn toggle_note(mut notes: Vec<Note>, id: u64) -> bool {
+    for i in 0..notes.len() {
+        if notes[i].id == id {
+            notes[i].done = !notes[i].done
+            return true
+        }
+    }
+    false
+}
+
+/// Deterministic display pair code derived from the workspace path and active file.
+pub fn derive_pair_code(seed: str) -> str {
+    let bs: [u8] = seed
+    let h = 2166136261u32
+    for i in 0..bs.len() {
+        h = (h ^ bs[i].to_u32()).wrapping_mul(16777619u32)
+    }
+    let digits = h % 10000u32
+    let body = std.text.show(digits)
+    let padded = if body.len() == 1 { "000$body" } else if body.len() == 2 { "00$body" } else if body.len() == 3 { "0$body" } else { body }
+    "SANG-$padded"
+}
+
+pub fn help_lines() -> Vec<str> {
+    let out = Vec.with_capacity<str>(14)
+    out.push("/help                       show this reference")
+    out.push("/term <cmd>  or  !<cmd>     run a shell command in the workspace")
+    out.push("/open <path>                open a file in the editor")
+    out.push("/new <path>                 create and open a file")
+    out.push("/save                       save the active editor buffer")
+    out.push("/note <text>                append a note")
+    out.push("/todo <text>                add a task")
+    out.push("/done <id>                  toggle a task by id")
+    out.push("/mode editor|terminal|notes|relay")
+    out.push("/share                      start or stop the remote relay dashboard")
+    out.push("/pair <code>                verify the workspace pair code")
+    out.push("/theme                      switch dark / light")
+    out.push("")
+    out.push("Natural language: show files | run tests | git status | open notes | where am i")
+    out
+}

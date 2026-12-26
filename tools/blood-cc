@@ -1,0 +1,14 @@
+#!/bin/sh
+# Ubuntu arm64 container on PRoot ships GCC sysroot + Termux clang, but clang's default
+# target is Android. Point it at the glibc sysroot so Blood can compile and link native code.
+exec /data/data/com.termux/files/usr/bin/clang \
+  --target=aarch64-linux-gnu \
+  -nostdinc \
+  -isystem /usr/lib/gcc/aarch64-linux-gnu/15/include \
+  -isystem /usr/include/aarch64-linux-gnu \
+  -isystem /usr/include \
+  -B/usr/lib/aarch64-linux-gnu \
+  -B/usr/lib/gcc/aarch64-linux-gnu/15 \
+  -L/usr/lib/aarch64-linux-gnu \
+  -L/usr/lib/gcc/aarch64-linux-gnu/15 \
+  "$@"

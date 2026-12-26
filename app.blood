@@ -1,0 +1,875 @@
+namespace sanguine
+
+/// Messages only exist so buttons could be added later; keyboard input is handled directly in
+/// `on_event` to keep the command bar and editor focus model completely predictable.
+@derive(Copy)
+pub enum Msg {
+    Noop,
+}
+
+@derive(Copy, Eq)
+pub enum Focus {
+    Command,
+    Editor,
+}
+
+pub struct AppState {
+    pub cwd: str,
+    pub files: Vec<FileEntry>,
+    pub mode: Mode,
+    pub focus: Focus,
+    pub active_file: str,
+    pub editor_text: str,
+    pub editor_cursor: u64,
+    pub editor_dirty: bool,
+    pub editor_scroll: u64,
+    pub input: tui.TextInputState,
+    pub history: Vec<str>,
+    pub terminal_log: Vec<CommandRecord>,
+    pub terminal_scroll: u64,
+    pub data: WorkspaceData,
+    pub relay_running: bool,
+    pub relay_port: u16,
+    pub relay_pid: u64,
+    pub pair_code: str,
+    pub status: str,
+    pub status_ok: bool,
+    pub show_help: bool,
+}
+
+/// Builds the initial application state from disk: cwd, sidebar files, persisted notes, active
+/// file, and whether a relay child from an earlier session is still alive.
+pub fn new_state() -> AppState needs { std.sys.Fs, std.sys.Process } {
+    let pwd = run_shell("pwd", ".")
+    let cwd = if pwd.ok && pwd.output.trim().len() > 0 { pwd.output.trim().clone() } else { ".".clone() }
+    let data = load_workspace()
+    let pair = workspace_pair_code(data)
+    let active = data.active_file.clone()
+    let editor_text = "".clone()
+    let active_file = "".clone()
+    if active.len() > 0 {
+        let loaded = load_file(active)
+        if loaded.ok {
+            editor_text = loaded.text
+            active_file = active.clone()
+        }
+    }
+    let pid = read_relay_pid() ?? 0u64
+    let alive = process_alive(pid)
+    let mode: Mode = if active_file.len() > 0 { .Editor } else { .Terminal }
+    let focus: Focus = if mode is .Editor { .Editor } else { .Command }
+    let status = if active_file.len() > 0 {
+        "Restored your workspace. Tab switches to the command bar.".clone()
+    } else {
+        "Welcome to Sanguine. Type /help, open a file, or ask in plain language.".clone()
+    }
+    AppState {
+        cwd,
+        files: list_dir("."),
+        mode,
+        focus,
+        active_file,
+        editor_text,
+        editor_cursor: 0u64,
+        editor_dirty: false,
+        editor_scroll: 0u64,
+        input: tui.TextInputState.single_line(),
+        history: Vec.new(),
+        terminal_log: Vec.new(),
+        terminal_scroll: 0u64,
+        data,
+        relay_running: alive,
+        relay_port: 8787u16,
+        relay_pid: if alive { pid } else { 0u64 },
+        pair_code: pair,
+        status,
+        status_ok: true,
+        show_help: false,
+    }
+}
+
+fn persist(s: AppState) -> bool needs { std.sys.Fs } {
+    let data = WorkspaceData {
+        notes: s.data.notes.clone(),
+        active_file: s.active_file.clone(),
+        theme_light: s.data.theme_light,
+    }
+    save_workspace(data)
+}
+
+fn set_mode(mut s: AppState, mode: Mode) {
+    s.mode = mode
+    s.focus = if mode is .Editor { .Editor } else { .Command }
+}
+
+fn set_status(mut s: AppState, message: str, ok: bool) {
+    s.status = message.clone()
+    s.status_ok = ok
+}
+
+fn open_path(mut s: AppState, raw: str) needs { std.sys.Fs } {
+    let path = raw.trim().clone()
+    if path.len() == 0 {
+        set_status(mut s, "Usage: /open <path>", false)
+        return
+    }
+    let loaded = load_file(path)
+    if !loaded.ok {
+        let message = loaded.message.clone()
+        set_status(mut s, message, false)
+        return
+    }
+    s.active_file = path.clone()
+    s.editor_text = loaded.text
+    s.editor_cursor = 0u64
+    s.editor_dirty = false
+    s.editor_scroll = 0u64
+    set_mode(mut s, .Editor)
+    set_status(mut s, loaded.message, true)
+    let _ = persist(s)
+}
+
+fn new_path(mut s: AppState, raw: str) needs { std.sys.Fs } {
+    let path = raw.trim().clone()
+    if path.len() == 0 {
+        set_status(mut s, "Usage: /new <path>", false)
+        return
+    }
+    let exists = std.sys.Fs.exists(path) ?? false
+    if !exists {
+        let saved = save_file(path, "")
+        if !saved.ok {
+            set_status(mut s, saved.message, false)
+            return
+        }
+    }
+    open_path(mut s, path)
+    if s.status_ok { set_status(mut s, "Ready to edit $path", true) }
+}
+
+fn save_active(mut s: AppState) needs { std.sys.Fs } {
+    if s.active_file.len() == 0 {
+        set_status(mut s, "No file open. Use /open <path> or /new <path>.", false)
+        return
+    }
+    let saved = save_file(s.active_file, s.editor_text)
+    if saved.ok {
+        s.editor_dirty = false
+        set_status(mut s, saved.message, true)
+        let _ = persist(s)
+    } else {
+        set_status(mut s, saved.message, false)
+    }
+}
+
+fn execute_shell(mut s: AppState, raw: str) needs { std.sys.Fs, std.sys.Process } {
+    let command = raw.trim().clone()
+    if command.len() == 0 {
+        set_status(mut s, "Usage: !<command> or /term <command>", false)
+        return
+    }
+    let result = run_shell(command, s.cwd)
+    let ok = result.ok
+    let code = result.exit_code
+    let ms = result.elapsed_ms
+    let record = CommandRecord {
+        command: command.clone(),
+        output: result.output,
+        ok,
+    }
+    s.terminal_log.push(record)
+    s.terminal_scroll = 0u64
+    s.files = list_dir(".")
+    set_mode(mut s, .Terminal)
+    if ok {
+        set_status(mut s, "Completed in ${ms} ms", true)
+    } else {
+        set_status(mut s, "Failed with exit $code in ${ms} ms", false)
+    }
+}
+
+fn toggle_relay(mut s: AppState) needs { std.sys.Fs, std.sys.Process } {
+    if s.relay_running {
+        let _ = stop_relay(s.relay_pid)
+        s.relay_running = false
+        s.relay_pid = 0u64
+        set_mode(mut s, .Relay)
+        set_status(mut s, "Relay stopped.", true)
+        return
+    }
+    let _ = persist(s)
+    let (ok, pid, detail) = start_relay(s.relay_port)
+    set_mode(mut s, .Relay)
+    set_status(mut s, detail, ok)
+    if ok {
+        s.relay_running = true
+        s.relay_pid = pid
+    }
+}
+
+fn add_note(mut s: AppState, text: str, task: bool) needs { std.sys.Fs } {
+    let body = text.trim().clone()
+    if body.len() == 0 {
+        set_status(mut s, "Usage: /note <text> or /todo <text>", false)
+        return
+    }
+    let id = next_note_id(s.data.notes)
+    s.data.notes.push(Note { id, text: body, done: false, task })
+    let _ = persist(s)
+    set_mode(mut s, .Notes)
+    if task {
+        set_status(mut s, "Task #$id added.", true)
+    } else {
+        set_status(mut s, "Note #$id captured.", true)
+    }
+}
+
+fn complete_task(mut s: AppState, raw: str) needs { std.sys.Fs } {
+    let arg = raw.trim()
+    if arg.len() == 0 {
+        set_mode(mut s, .Notes)
+        set_status(mut s, "Use /todo <text> to add a task, or click a task in the list.", true)
+        return
+    }
+    match parse_task_id(arg) {
+        .Some(id) => {
+            let changed = toggle_note(mut s.data.notes, id)
+            if changed {
+                let _ = persist(s)
+                set_mode(mut s, .Notes)
+                set_status(mut s, "Toggled #$id.", true)
+            } else {
+                set_status(mut s, "No note or task with id #$id.", false)
+            }
+        },
+        .None => set_status(mut s, "Task id must be a number, like /done 2.", false),
+    }
+}
+
+/// Executes one command-bar entry: slash command, natural-language phrase, or shell command.
+pub fn handle_command(mut s: AppState, raw: str) needs { std.sys.Fs, std.sys.Process } {
+    let text = raw.trim().clone()
+    if text.len() > 0 { s.history.push(text.clone()) }
+    let intent = plan(text)
+    match intent.kind {
+        .Help => {
+            s.show_help = true
+            set_status(mut s, "Command reference opened. Press Esc to close.", true)
+        },
+        .Run => execute_shell(mut s, intent.arg),
+        .Open => open_path(mut s, intent.arg),
+        .NewFile => new_path(mut s, intent.arg),
+        .Save => save_active(mut s),
+        .Note => add_note(mut s, intent.arg, false),
+        .Task => add_note(mut s, intent.arg, true),
+        .Done => complete_task(mut s, intent.arg),
+        .Mode => match mode_from_name(intent.arg) {
+            .Some(m) => {
+                set_mode(mut s, m)
+                set_status(mut s, "Workspace: ${mode_name(m)}", true)
+            },
+            .None => set_status(mut s, "Unknown workspace. Use editor, terminal, notes, or relay.", false),
+        },
+        .Share => toggle_relay(mut s),
+        .Pair => {
+            let given = intent.arg.trim().upper()
+            if given.len() == 0 || given == s.pair_code {
+                set_mode(mut s, .Relay)
+                set_status(mut s, "Relay pair code is ${s.pair_code}.", true)
+            } else if given == s.pair_code.upper() {
+                set_mode(mut s, .Relay)
+                set_status(mut s, "Paired with ${s.pair_code}.", true)
+            } else {
+                set_status(mut s, "Pair code mismatch. This workspace expects ${s.pair_code}.", false)
+            }
+        },
+        .Theme => {
+            s.data.theme_light = !s.data.theme_light
+            let _ = persist(s)
+            if s.data.theme_light {
+                set_status(mut s, "Theme: light", true)
+            } else {
+                set_status(mut s, "Theme: dark", true)
+            }
+        },
+        .Chat => {
+            let answer_text = answer(intent.arg)
+            s.terminal_log.push(CommandRecord {
+                command: concat("? ", intent.arg),
+                output: answer_text.clone(),
+                ok: true,
+            })
+            s.terminal_scroll = 0u64
+            set_mode(mut s, .Terminal)
+            set_status(mut s, answer_text, true)
+        },
+    }
+}
+
+fn submit(mut s: AppState) needs { std.sys.Fs, std.sys.Process } {
+    let raw = s.input.text()
+    s.input.clear()
+    if raw.trim().len() > 0 { handle_command(mut s, raw) }
+}
+
+fn is_printable(code: u32) -> bool {
+    if code < 32u32 || code == 127u32 { return false }
+    // Function and navigation keys live in the high private-use-ish range used by pkg/terminal.
+    if code >= 57344u32 && code <= 57400u32 { return false }
+    true
+}
+
+fn keep_cursor_visible(mut s: AppState) {
+    let line = cursor_line(s.editor_text, s.editor_cursor)
+    if line < s.editor_scroll { s.editor_scroll = line }
+    if line >= s.editor_scroll + 15u64 { s.editor_scroll = line - 14u64 }
+}
+
+fn handle_editor_key(mut s: AppState, code: u32, mods: u8) -> tui.Action {
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let alt = (mods & terminal.MOD_ALT) != 0
+    let edited = false
+    if code == terminal.KEY_ENTER || code == 10u32 {
+        s.editor_text = insert_text(s.editor_text, s.editor_cursor, "\n")
+        s.editor_cursor += 1u64
+        edited = true
+    } else if code == terminal.KEY_BACKSPACE {
+        let (text, at) = remove_before(s.editor_text, s.editor_cursor)
+        s.editor_text = text
+        s.editor_cursor = at
+        edited = true
+    } else if code == terminal.KEY_DELETE {
+        s.editor_text = remove_at(s.editor_text, s.editor_cursor)
+        edited = true
+    } else if code == terminal.KEY_LEFT {
+        s.editor_cursor = move_left(s.editor_text, s.editor_cursor)
+    } else if code == terminal.KEY_RIGHT {
+        s.editor_cursor = move_right(s.editor_text, s.editor_cursor)
+    } else if code == terminal.KEY_UP {
+        s.editor_cursor = move_up(s.editor_text, s.editor_cursor)
+    } else if code == terminal.KEY_DOWN {
+        s.editor_cursor = move_down(s.editor_text, s.editor_cursor)
+    } else if code == terminal.KEY_HOME || (ctrl && code == 'a') {
+        s.editor_cursor = move_home(s.editor_text, s.editor_cursor)
+    } else if code == terminal.KEY_END || (ctrl && code == 'e') {
+        s.editor_cursor = move_end(s.editor_text, s.editor_cursor)
+    } else if code == terminal.KEY_PAGE_UP {
+        if s.editor_scroll >= 10u64 { s.editor_scroll -= 10u64 } else { s.editor_scroll = 0u64 }
+    } else if code == terminal.KEY_PAGE_DOWN {
+        let lines = line_count(s.editor_text)
+        let want = s.editor_scroll + 10u64
+        s.editor_scroll = if want + 5u64 < lines { want } else { if lines > 5u64 { lines - 5u64 } else { 0u64 } }
+    } else if !ctrl && !alt && is_printable(code) {
+        let ch = std.text.from_scalar(code)
+        s.editor_text = insert_text(s.editor_text, s.editor_cursor, ch)
+        s.editor_cursor += ch.len()
+        edited = true
+    } else {
+        return .None
+    }
+    if edited { s.editor_dirty = true }
+    keep_cursor_visible(mut s)
+    .Redraw
+}
+
+fn handle_key(mut s: AppState, code: u32, mods: u8, kind: u8) -> tui.Action needs { std.sys.Fs, std.sys.Process } {
+    if kind == terminal.KEY_RELEASE { return .None }
+    let ev = terminal.Event.Key { code, mods, kind, key: 0u32, us_key: Option.None }
+    if s.show_help {
+        if code == terminal.KEY_ESCAPE || tui.matches_chord(tui.chord(terminal.KEY_F1, 0), ev) || code == 'q' {
+            s.show_help = false
+            return .Redraw
+        }
+        return .None
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_F1, 0), ev) {
+        s.show_help = true
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('1', terminal.MOD_CTRL), ev) { set_mode(mut s, .Editor); return .Redraw }
+    if tui.matches_chord(tui.chord('2', terminal.MOD_CTRL), ev) { set_mode(mut s, .Terminal); return .Redraw }
+    if tui.matches_chord(tui.chord('3', terminal.MOD_CTRL), ev) { set_mode(mut s, .Notes); return .Redraw }
+    if tui.matches_chord(tui.chord('4', terminal.MOD_CTRL), ev) { set_mode(mut s, .Relay); return .Redraw }
+    if tui.matches_chord(tui.chord('s', terminal.MOD_CTRL), ev) {
+        save_active(mut s)
+        return .Redraw
+    }
+    if code == terminal.KEY_TAB && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0 {
+        if s.mode is .Editor {
+            if s.focus is .Editor {
+                s.focus = .Command
+            } else {
+                s.focus = .Editor
+            }
+            return .Redraw
+        }
+        return .None
+    }
+    if code == terminal.KEY_ESCAPE && mods == 0u8 {
+        if s.focus is .Editor {
+            s.focus = .Command
+            return .Redraw
+        }
+        if !s.input.is_empty() {
+            s.input.clear()
+            return .Redraw
+        }
+        return .None
+    }
+    if s.mode is .Editor && s.focus is .Editor {
+        return handle_editor_key(mut s, code, mods)
+    }
+    let key = tui.KeyEvent { code, mods, kind }
+    match s.input.handle_key(key) {
+        .Submit => {
+            submit(mut s)
+            .Redraw
+        },
+        .Changed => .Redraw,
+        .Cancel => .Redraw,
+        .None => .None,
+    }
+}
+
+/// Public event entry point used by `tui.run` and by headless tests.
+pub fn on_event(mut s: AppState, ev: terminal.Event, rx: [u8]) -> tui.Action needs { std.sys.Fs, std.sys.Process } {
+    match ev {
+        terminal.Event.Key { code, mods, kind, .. } => handle_key(mut s, code, mods, kind),
+        terminal.Event.Paste { span } => {
+            let off = span.off.to_u64()
+            let slen = span.len.to_u64()
+            if off > rx.len() || slen > rx.len() - off { return .None }
+            let pasted = std.text.from_utf8_lossy(rx[off..off + slen])
+            if s.mode is .Editor && s.focus is .Editor {
+                s.editor_text = insert_text(s.editor_text, s.editor_cursor, pasted)
+                s.editor_cursor += pasted.len()
+                s.editor_dirty = true
+                keep_cursor_visible(mut s)
+            } else {
+                let _ = s.input.paste(pasted)
+            }
+            .Redraw
+        },
+        _ => .None,
+    }
+}
+
+pub fn on_msg(mut _s: AppState, move _msg: Msg) -> tui.Action { .None }
+
+fn short_cwd(cwd: str) -> str {
+    let bs: [u8] = cwd
+    let i = bs.len()
+    while i > 0 {
+        i -= 1
+        if bs[i] == '/' {
+            if i + 1u64 < bs.len() { return cwd[i + 1u64..].clone() }
+        }
+    }
+    cwd.clone()
+}
+
+fn gutter_label(n: u64) -> str {
+    let raw = std.text.show(n)
+    if raw.len() == 1u64 { "  $raw " }
+    else if raw.len() == 2u64 { " $raw " }
+    else if raw.len() == 3u64 { "$raw " }
+    else { "$raw " }
+}
+
+fn tone_color(th: tui.Theme, tone: syntax.Tone) -> tui.Color {
+    match tone {
+        .Keyword => th.accent.foreground,
+        .Function => th.link.foreground,
+        .StringLit => th.ok.foreground,
+        .Comment => th.quiet.foreground,
+        .Number => th.warn.foreground,
+        .Type => th.link.foreground,
+        .Constant => th.warn.foreground,
+        .Addition => th.ok.foreground,
+        .Deletion => th.danger.foreground,
+        .Info => th.accent.foreground,
+        _ => th.text.foreground,
+    }
+}
+
+fn draw_header(s: AppState, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.row(tui.Box { width: .Fill, height: .fixed(1), background: th.raised, padding: .x(1), gap: 1, align: .Center }, { mut v =>
+        v.text("SANGUINE", tui.TextOptions { foreground: th.accent.foreground, bold: true })
+        v.text_untrusted(short_cwd(s.cwd), tui.TextOptions { foreground: th.quiet.foreground })
+        v.spacer(.Fill, .fixed(1))
+        tab_chip(mut v, .Editor, s.mode)
+        tab_chip(mut v, .Terminal, s.mode)
+        tab_chip(mut v, .Notes, s.mode)
+        tab_chip(mut v, .Relay, s.mode)
+        if s.relay_running {
+            v.text("● LIVE", tui.TextOptions { foreground: th.ok.foreground, bold: true })
+        } else {
+            v.text("○ off", tui.TextOptions { foreground: th.quiet.foreground })
+        }
+        v.text_untrusted(s.pair_code, tui.TextOptions { foreground: th.warn.foreground })
+    })
+}
+
+fn tab_chip(mut v: tui.View<Msg>, mode: Mode, active: Mode) {
+    let th = v.theme()
+    let is_active = mode == active
+    let bg = if is_active { th.selected } else { th.raised }
+    let fg = if is_active { th.accent.foreground } else { th.quiet.foreground }
+    v.badge(mode_name(mode), tui.Style { foreground: fg, background: bg, bold: is_active })
+}
+
+fn draw_sidebar(s: AppState, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.col(tui.Box { width: .fixed(24), height: .Fill, background: th.sunken, padding: .xy(1, 0) }, { mut v =>
+        v.text("FILES", tui.TextOptions { foreground: th.quiet.foreground, bold: true })
+        v.text("──────", tui.TextOptions { foreground: th.border })
+        let files = s.files
+        let max_show = 12u64
+        if files.len() == 0 {
+            v.text("(empty)", tui.TextOptions { foreground: th.quiet.foreground })
+        }
+        let count = if files.len() > max_show { max_show } else { files.len() }
+        for i in 0..count {
+            let entry = files[i]
+            let suffix = if entry.kind is .Dir { "/" } else { "" }
+            let label = " ${entry.name}$suffix"
+            let active = entry.name == s.active_file
+            if active {
+                v.text_untrusted(label, tui.TextOptions { foreground: th.accent.foreground, bold: true })
+            } else {
+                v.text_untrusted(label, tui.TextOptions { foreground: th.text.foreground })
+            }
+        }
+        if files.len() > max_show {
+            v.text(" +${files.len() - max_show} more", tui.TextOptions { foreground: th.quiet.foreground })
+        }
+        v.text("", tui.TextOptions {})
+        v.text("BOARD", tui.TextOptions { foreground: th.quiet.foreground, bold: true })
+        v.text("──────", tui.TextOptions { foreground: th.border })
+        let total = s.data.notes.len()
+        let tasks = task_count(s.data.notes)
+        let done = done_count(s.data.notes)
+        v.text("notes $total", tui.TextOptions { foreground: th.text.foreground })
+        v.text("tasks $tasks · done $done", tui.TextOptions { foreground: th.text.foreground })
+        v.text("theme ${if s.data.theme_light { "light" } else { "dark" }}", tui.TextOptions { foreground: th.quiet.foreground })
+    })
+}
+
+fn draw_main(s: AppState, mut v: tui.View<Msg>) {
+    match s.mode {
+        .Editor => draw_editor_pane(s, mut v),
+        .Terminal => draw_terminal_pane(s, mut v),
+        .Notes => draw_notes_pane(s, mut v),
+        .Relay => draw_relay_pane(s, mut v),
+    }
+}
+
+fn pane_title(mut v: tui.View<Msg>, title: str, subtitle: str) {
+    let th = v.theme()
+    v.row(tui.Box { width: .Fill, height: .fixed(1), padding: .xy(1, 0), gap: 1, align: .Center }, { mut v =>
+        v.text(title, tui.TextOptions { foreground: th.accent.foreground, bold: true })
+        v.text_untrusted(subtitle, tui.TextOptions { foreground: th.quiet.foreground })
+    })
+}
+
+fn draw_editor_pane(s: AppState, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let cur_line = cursor_line(s.editor_text, s.editor_cursor)
+    let cur_col = cursor_col(s.editor_text, s.editor_cursor)
+    v.col(tui.Box { width: .Fill, height: .Fill, background: th.base }, { mut v =>
+        let name = if s.active_file.len() > 0 { s.active_file } else { "(no file open)" }
+        let badge = if s.editor_dirty { "  modified" } else { "" }
+        let pos = "Ln ${cur_line + 1u64}, Col ${cur_col + 1u64} · ${if s.focus is .Editor { "EDITING" } else { "VIEW" }}"
+        pane_title(mut v, "EDITOR", "$name$badge")
+        v.row(tui.Box { width: .Fill, height: .fixed(1), padding: .xy(1, 0) }, { mut v =>
+            v.spacer(.Fill, .fixed(1))
+            v.text(pos, tui.TextOptions { foreground: th.quiet.foreground })
+        })
+        if s.active_file.len() == 0 {
+            v.text("", tui.TextOptions {})
+            v.text("  No file is open yet.", tui.TextOptions { foreground: th.text.foreground })
+            v.text("  Try:  /open main.blood   ·   /new notes/todo.md   ·   /term ls", tui.TextOptions { foreground: th.quiet.foreground })
+            v.text("  Or press Tab from the command bar to start typing in a new file.", tui.TextOptions { foreground: th.quiet.foreground })
+            return
+        }
+        v.scroll("editor-scroll", tui.Scroll {
+            width: .Fill,
+            height: .Fill,
+            background: th.base,
+            padding: .xy(1, 0),
+            offset_y: s.editor_scroll.to_u32(),
+            scrollbar: true,
+        }, { mut v =>
+            let lines = split_lines(s.editor_text)
+            let lang = language_for(s.active_file)
+            let lx = syntax.start(lang)
+            let spans = Vec.with_capacity<syntax.Span>(32)
+            let total = lines.len()
+            let start = if s.editor_scroll < total { s.editor_scroll } else { if total > 0 { total - 1u64 } else { 0u64 } }
+            let max_lines = 400u64
+            let shown = 0u64
+            let li = start
+            while li < total && shown < max_lines {
+                let line = lines[li]
+                syntax.lex_line(mut lx, line, mut spans)
+                let bg = if li == cur_line { th.raised } else { th.base }
+                let g = v.open_rich(tui.TextOptions {
+                    width: .Fill,
+                    height: .fixed(1),
+                    background: bg,
+                    foreground: th.text.foreground,
+                })
+                let gutter_fg = if li == cur_line { th.accent.foreground } else { th.quiet.foreground }
+                v.span(gutter_label(li + 1u64), tui.Style { foreground: gutter_fg, bold: li == cur_line })
+                let cursor = 0u64
+                let nspans = spans.len()
+                for si in 0..nspans {
+                    let sp = spans[si]
+                    if sp.start > cursor && sp.start <= line.len() {
+                        let piece = line[cursor..sp.start].clone()
+                        v.span(piece, tui.Style { foreground: th.text.foreground })
+                    }
+                    if sp.end > sp.start && sp.end <= line.len() {
+                        let piece = line[sp.start..sp.end].clone()
+                        v.span(piece, tui.Style { foreground: tone_color(th, sp.tone), bold: sp.tone is .Keyword })
+                    }
+                    if sp.end > cursor { cursor = sp.end }
+                }
+                if cursor < line.len() {
+                    let rest = line[cursor..].clone()
+                    v.span(rest, tui.Style { foreground: th.text.foreground })
+                }
+                v.end_rich(move g)
+                li += 1u64
+                shown += 1u64
+            }
+            if total > shown && start + shown < total {
+                v.text("  … ${total - (start + shown)} more lines", tui.TextOptions { foreground: th.quiet.foreground })
+            }
+        })
+        v.text("  Tab: command bar / editor   ·   Ctrl+S: save   ·   Ctrl+1..4: workspaces   ·   F1: help", tui.TextOptions { foreground: th.quiet.foreground })
+    })
+}
+
+fn draw_terminal_pane(s: AppState, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.col(tui.Box { width: .Fill, height: .Fill, background: th.base }, { mut v =>
+        pane_title(mut v, "TERMINAL", "commands run in the workspace directory · newest first")
+        if s.terminal_log.len() == 0 {
+            v.text("", tui.TextOptions {})
+            v.text("  Shell output appears here.", tui.TextOptions { foreground: th.text.foreground })
+            v.text("  Type a command in the bar below:  !ls -la   ·   pwd   ·   run tests", tui.TextOptions { foreground: th.quiet.foreground })
+            v.text("  Or ask Sanguine:  show files   ·   git status   ·   what changed", tui.TextOptions { foreground: th.quiet.foreground })
+            return
+        }
+        v.scroll("term-scroll", tui.Scroll {
+            width: .Fill,
+            height: .Fill,
+            background: th.base,
+            padding: .xy(1, 0),
+            offset_y: s.terminal_scroll.to_u32(),
+            scrollbar: true,
+        }, { mut v =>
+            let i = s.terminal_log.len()
+            while i > 0 {
+                i -= 1u64
+                let rec = s.terminal_log[i]
+                let prompt_color = if rec.ok { th.ok.foreground } else { th.danger.foreground }
+                let g = v.open_rich(tui.TextOptions { width: .Fill, height: .fixed(1), background: th.base })
+                v.span("❯ ", tui.Style { foreground: th.accent.foreground, bold: true })
+                v.span(rec.command, tui.Style { foreground: prompt_color, bold: true })
+                v.end_rich(move g)
+                let out_lines = split_lines(rec.output)
+                let out_fg = if rec.ok { th.text.foreground } else { th.danger.foreground }
+                let out_count = out_lines.len()
+                let shown = if out_count > 80u64 { 80u64 } else { out_count }
+                for j in 0..shown {
+                    let label = concat("  ", out_lines[j])
+                    v.text_untrusted(label, tui.TextOptions { width: .Fill, height: .fixed(1), foreground: out_fg })
+                }
+                if out_count > shown {
+                    v.text("  … output clipped; copy larger output to a file if needed", tui.TextOptions { foreground: th.quiet.foreground })
+                }
+                v.text("", tui.TextOptions {})
+            }
+        })
+        v.text("  /run <cmd> or !<cmd> runs a shell command   ·   /mode editor|notes|relay", tui.TextOptions { foreground: th.quiet.foreground })
+    })
+}
+
+fn draw_notes_pane(s: AppState, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let total = s.data.notes.len()
+    let tasks = task_count(s.data.notes)
+    let done = done_count(s.data.notes)
+    v.col(tui.Box { width: .Fill, height: .Fill, background: th.base }, { mut v =>
+        pane_title(mut v, "NOTES & TASKS", "$total items · $tasks tasks · $done done")
+        if total == 0 {
+            v.text("", tui.TextOptions {})
+            v.text("  Your local board is empty.", tui.TextOptions { foreground: th.text.foreground })
+            v.text("  Add notes:   /note Ship the Sanguine prototype", tui.TextOptions { foreground: th.quiet.foreground })
+            v.text("  Add tasks:   /todo Write relay docs", tui.TextOptions { foreground: th.quiet.foreground })
+            v.text("  Complete:    /done 1", tui.TextOptions { foreground: th.quiet.foreground })
+            return
+        }
+        v.scroll("notes-scroll", tui.Scroll {
+            width: .Fill,
+            height: .Fill,
+            background: th.base,
+            padding: .xy(1, 0),
+            scrollbar: true,
+        }, { mut v =>
+            for i in 0..s.data.notes.len() {
+                let item = s.data.notes[i]
+                let marker = if item.task {
+                    if item.done { "[x]" } else { "[ ]" }
+                } else {
+                    if item.done { "[-]" } else { " · " }
+                }
+                let label = " $marker  #${item.id}  ${item.text}"
+                let fg = if item.done {
+                    th.quiet.foreground
+                } else if item.task {
+                    th.warn.foreground
+                } else {
+                    th.text.foreground
+                }
+                let g = v.open_rich(tui.TextOptions { width: .Fill, height: .fixed(1), background: th.base })
+                v.span(label, tui.Style { foreground: fg, strike: item.done })
+                v.end_rich(move g)
+            }
+        })
+        v.text("  /note <text>   ·   /todo <text>   ·   /done <id>   ·   notes persist in .sanguine/workspace.json", tui.TextOptions { foreground: th.quiet.foreground })
+    })
+}
+
+fn draw_relay_pane(s: AppState, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.col(tui.Box { width: .Fill, height: .Fill, background: th.base, padding: .xy(1, 0) }, { mut v =>
+        v.row(tui.Box { width: .Fill, height: .fixed(1), gap: 1, align: .Center }, { mut v =>
+            v.text("REMOTE RELAY", tui.TextOptions { foreground: th.accent.foreground, bold: true })
+            if s.relay_running {
+                v.badge("LIVE", tui.Style { foreground: th.ok.foreground, background: th.selected, bold: true })
+            } else {
+                v.badge("OFFLINE", tui.Style { foreground: th.quiet.foreground, background: th.raised })
+            }
+            v.spacer(.Fill, .fixed(1))
+            v.text("pair ${s.pair_code}", tui.TextOptions { foreground: th.warn.foreground, bold: true })
+        })
+        v.text("", tui.TextOptions {})
+        if s.relay_running {
+            v.text("  Open locally, or replace 127.0.0.1 with this machine's LAN IP to share:", tui.TextOptions { foreground: th.text.foreground })
+            v.text("    http://127.0.0.1:${s.relay_port}/", tui.TextOptions { foreground: th.ok.foreground, bold: true })
+            v.text("  JSON snapshot:  http://127.0.0.1:${s.relay_port}/snapshot.json", tui.TextOptions { foreground: th.link.foreground })
+            v.text("  Health check:   http://127.0.0.1:${s.relay_port}/health", tui.TextOptions { foreground: th.link.foreground })
+            v.text("", tui.TextOptions {})
+            v.text("  Relay process PID: ${s.relay_pid}", tui.TextOptions { foreground: th.text.foreground })
+            v.text("  The dashboard is read-only and re-reads .sanguine/workspace.json on every request.", tui.TextOptions { foreground: th.quiet.foreground })
+            v.text("  Plain HTTP prototype bound to all interfaces; share only on trusted networks.", tui.TextOptions { foreground: th.quiet.foreground })
+            v.text("", tui.TextOptions {})
+            v.text("  Run /note or /todo and hit refresh in the browser to see updates live.", tui.TextOptions { foreground: th.text.foreground })
+        } else {
+            v.text("  The relay is stopped.", tui.TextOptions { foreground: th.text.foreground })
+            v.text("", tui.TextOptions {})
+            v.text("  Run /share to start a local HTTP dashboard and JSON snapshot server.", tui.TextOptions { foreground: th.quiet.foreground })
+            v.text("  Run /pair ${s.pair_code} to verify the workspace pair code.", tui.TextOptions { foreground: th.quiet.foreground })
+            v.text("" , tui.TextOptions {})
+            v.text("  When live, the page shows notes/tasks and the active file with escaping for untrusted text.", tui.TextOptions { foreground: th.quiet.foreground })
+            v.text("  Try it from another shell: curl -s http://127.0.0.1:${s.relay_port}/", tui.TextOptions { foreground: th.quiet.foreground })
+        }
+        v.text("", tui.TextOptions {})
+        v.text("  /share starts or stops the relay child process   ·   Ctrl+4 opens this workspace", tui.TextOptions { foreground: th.quiet.foreground })
+    })
+}
+
+fn active_placeholder(s: AppState) -> str {
+    if s.mode is .Editor && s.focus is .Editor {
+        return "Editing ${s.active_file}".clone()
+    }
+    if s.mode is .Terminal {
+        return "Run a command or ask: show files, git status, !ls -la".clone()
+    }
+    if s.mode is .Notes {
+        return "Add: /note <text>  /todo <text>  /done <id>  or /mode editor".clone()
+    }
+    if s.mode is .Relay {
+        return "/share to toggle the relay, /pair <code>, /note <text>".clone()
+    }
+    return "Type a command or question… (/help)".clone()
+}
+
+fn draw_command_bar(s: AppState, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let text = s.input.text()
+    let empty = text.len() == 0
+    let shown = if empty { active_placeholder(s) } else { text }
+    v.row(tui.Box { width: .Fill, height: .fixed(1), background: th.raised, padding: .x(1), gap: 1, align: .Center }, { mut v =>
+        if s.mode is .Editor && s.focus is .Editor {
+            v.text("EDIT", tui.TextOptions { foreground: th.ok.foreground, bold: true })
+        } else {
+            v.text("❯", tui.TextOptions { foreground: th.accent.foreground, bold: true })
+        }
+        let fg = if empty { th.quiet.foreground } else { th.text.foreground }
+        v.text_untrusted(shown, tui.TextOptions { width: .Fill, height: .fixed(1), foreground: fg, background: th.raised })
+    })
+}
+
+fn draw_status_bar(s: AppState, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let status_text = if s.status.len() > 0 { s.status } else { "Ready" }
+    let status_fg = if s.status_ok { th.ok.foreground } else { th.danger.foreground }
+    let focus_label = if s.focus is .Editor { "edit" } else { "bar" }
+    let relay_label = if s.relay_running { "relay :${s.relay_port}" } else { "relay off" }
+    let right = "${mode_name(s.mode)} · $focus_label · ${s.pair_code} · $relay_label · F1"
+    v.row(tui.Box { width: .Fill, height: .fixed(1), background: th.sunken, padding: .x(1), gap: 1, align: .Center }, { mut v =>
+        v.text_untrusted(status_text, tui.TextOptions { width: .Fill, height: .fixed(1), foreground: status_fg, background: th.sunken })
+        v.text(right, tui.TextOptions { foreground: th.quiet.foreground, background: th.sunken })
+    })
+}
+
+fn draw_help(s: AppState, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let _ = s
+    v.overlay("help-overlay", tui.Overlay {
+        width: .Fill,
+        height: .fixed(21),
+        background: th.overlay,
+        border: .Rounded,
+        border_color: th.border_focus,
+        padding: .xy(1, 0),
+        anchor: .Center,
+        backdrop: true,
+        trap_focus: false,
+    }, { mut v =>
+        v.text(" SANGUINE COMMAND REFERENCE", tui.TextOptions { foreground: th.accent.foreground, bold: true })
+        let lines = help_lines()
+        for i in 0..lines.len() {
+            v.text_untrusted(lines[i], tui.TextOptions { foreground: th.text.foreground })
+        }
+        v.text(" Esc / F1 closes · Ctrl+1..4 workspaces · Tab focuses bar", tui.TextOptions { foreground: th.quiet.foreground })
+    })
+}
+
+fn draw_inner(s: AppState, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.col(tui.Box { width: .Fill, height: .Fill, background: th.base }, { mut v =>
+        draw_header(s, mut v)
+        v.row(tui.Box { width: .Fill, height: .Fill, background: th.base }, { mut v =>
+            draw_sidebar(s, mut v)
+            draw_main(s, mut v)
+        })
+        draw_command_bar(s, mut v)
+        draw_status_bar(s, mut v)
+        if s.show_help { draw_help(s, mut v) }
+    })
+}
+
+pub fn draw(s: AppState, mut v: tui.View<Msg>) {
+    if s.data.theme_light {
+        let next = tui.Theme.light(v.color_depth())
+        v.with_theme(next, { mut v => draw_inner(s, mut v) })
+    } else {
+        draw_inner(s, mut v)
+    }
+}

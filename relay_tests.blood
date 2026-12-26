@@ -1,0 +1,28 @@
+namespace sanguine
+
+test "relay app serves dashboard, snapshot and health" {
+    provide { std.sys.Host, RelayApp } {
+        let home = http.call(.Get, "/")
+        assert home.status == 200
+        assert home.content_type.contains("text/html")
+        let page = match home.body {
+            .Text(s) => s,
+            _ => "",
+        }
+        assert page.contains("SANGUINE RELAY")
+
+        let health = http.call(.Get, "/health")
+        assert health.status == 200
+
+        let missing = http.call(.Get, "/nope")
+        assert missing.status == 404
+    }
+}
+
+test "workspace pair code is deterministic" {
+    let data = WorkspaceData { notes: Vec.new(), active_file: "main.blood", theme_light: false }
+    let a = workspace_pair_code(data)
+    let b = workspace_pair_code(data)
+    assert a == b
+    assert a.starts_with("SANG-")
+}

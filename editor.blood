@@ -1,0 +1,173 @@
+namespace sanguine
+
+/// Pure UTF-8-safe text editing primitives used by the editor pane. Keeping cursor and splice
+/// math here means the TUI can stay a thin renderer and every editing operation is unit tested.
+pub fn line_count(text: str) -> u64 {
+    let bs: [u8] = text
+    let n = 1u64
+    for i in 0..bs.len() {
+        if bs[i] == '\n' { n += 1 }
+    }
+    n
+}
+
+/// Start and end byte offsets of a 0-based line, excluding its trailing newline.
+pub fn line_bounds(text: str, line: u64) -> (u64, u64) {
+    let bs: [u8] = text
+    let n = bs.len()
+    let want = line
+    let seen = 0u64
+    let start = 0u64
+    let i = 0u64
+    while i < n {
+        if seen == want {
+            let begin = i
+            while i < n && bs[i] != '\n' { i += 1 }
+            return (begin, i)
+        }
+        if bs[i] == '\n' {
+            seen += 1
+            if seen == want { start = i + 1 }
+        }
+        i += 1
+    }
+    if want == seen { (start, n) } else { (n, n) }
+}
+
+pub fn cursor_line(text: str, at: u64) -> u64 {
+    let lim = if at > text.len() { text.len() } else { at }
+    let bs: [u8] = text
+    let line = 0u64
+    for i in 0..lim {
+        if bs[i] == '\n' { line += 1 }
+    }
+    line
+}
+
+pub fn cursor_col(text: str, at: u64) -> u64 {
+    let lim = if at > text.len() { text.len() } else { at }
+    let (start, _) = line_bounds(text, cursor_line(text, lim))
+    lim - start
+}
+
+pub fn insert_text(text: str, at: u64, add: str) -> str {
+    let pos = if at > text.len() { text.len() } else { at }
+    let out = std.text.with_capacity(text.len() + add.len())
+    std.text.push(mut out, text[0..pos])
+    std.text.push(mut out, add)
+    std.text.push(mut out, text[pos..])
+    out
+}
+
+/// Removes the scalar before `at`; returns the new text and new byte offset.
+pub fn remove_before(text: str, at: u64) -> (str, u64) {
+    let pos = if at > text.len() { text.len() } else { at }
+    if pos == 0 { return (text.clone(), 0u64) }
+    let bs: [u8] = text
+    let start = pos - 1u64
+    let j = start
+    while j > 0 && (bs[j] & 0xC0u8) == 0x80u8 {
+        j -= 1
+    }
+    let out = std.text.with_capacity(text.len())
+    std.text.push(mut out, text[0..j])
+    std.text.push(mut out, text[pos..])
+    (out, j)
+}
+
+pub fn remove_at(text: str, at: u64) -> str {
+    if at >= text.len() { return text.clone() }
+    let pos = at
+    let bs: [u8] = text
+    let j = pos + 1u64
+    while j < bs.len() && (bs[j] & 0xC0u8) == 0x80u8 {
+        j += 1
+    }
+    let out = std.text.with_capacity(text.len())
+    std.text.push(mut out, text[0..pos])
+    std.text.push(mut out, text[j..])
+    out
+}
+
+pub fn move_left(text: str, at: u64) -> u64 {
+    let pos = if at > text.len() { text.len() } else { at }
+    if pos == 0 { return 0u64 }
+    let bs: [u8] = text
+    let j = pos - 1u64
+    while j > 0 && (bs[j] & 0xC0u8) == 0x80u8 {
+        j -= 1
+    }
+    j
+}
+
+pub fn move_right(text: str, at: u64) -> u64 {
+    let pos = if at > text.len() { text.len() } else { at }
+    if pos >= text.len() { return text.len() }
+    let bs: [u8] = text
+    let j = pos + 1u64
+    while j < bs.len() && (bs[j] & 0xC0u8) == 0x80u8 {
+        j += 1
+    }
+    j
+}
+
+pub fn move_home(text: str, at: u64) -> u64 {
+    let (start, _) = line_bounds(text, cursor_line(text, at))
+    start
+}
+
+pub fn move_end(text: str, at: u64) -> u64 {
+    let (_, end) = line_bounds(text, cursor_line(text, at))
+    end
+}
+
+pub fn move_up(text: str, at: u64) -> u64 {
+    let line = cursor_line(text, at)
+    if line == 0 { return move_home(text, at) }
+    let col = cursor_col(text, at)
+    let (start, end) = line_bounds(text, line - 1u64)
+    let target = start + col
+    if target > end { end } else { target }
+}
+
+pub fn move_down(text: str, at: u64) -> u64 {
+    let line = cursor_line(text, at)
+    if line + 1u64 >= line_count(text) { return move_end(text, at) }
+    let col = cursor_col(text, at)
+    let (start, end) = line_bounds(text, line + 1u64)
+    let target = start + col
+    if target > end { end } else { target }
+}
+
+/// Splits text into owned lines (without newline bytes) for rendering.
+pub fn split_lines(text: str) -> Vec<str> {
+    let out = Vec.with_capacity<str>(line_count(text) + 4u64)
+    let bs: [u8] = text
+    let start = 0u64
+    let i = 0u64
+    while i < bs.len() {
+        if bs[i] == '\n' {
+            out.push(text[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.push(text[start..].clone())
+    out
+}
+
+/// Maps a path suffix to a pkg/syntax language name.
+pub fn language_for(path: str) -> str {
+    let lower = path.lower()
+    if lower.ends_with(".blood") { return "blood" }
+    if lower.ends_with(".rs") { return "rust" }
+    if lower.ends_with(".py") { return "python" }
+    if lower.ends_with(".json") { return "json" }
+    if lower.ends_with(".md") { return "generic" }
+    if lower.ends_with(".sh") || lower.ends_with(".bash") || lower.ends_with(".zsh") { return "shell" }
+    if lower.ends_with(".js") || lower.ends_with(".ts") || lower.ends_with(".jsx") || lower.ends_with(".tsx") { return "webscript" }
+    if lower.ends_with(".c") || lower.ends_with(".h") || lower.ends_with(".cpp") || lower.ends_with(".hpp") { return "c" }
+    if lower.ends_with(".sql") { return "sql" }
+    if lower.ends_with(".toml") || lower.ends_with(".yaml") || lower.ends_with(".yml") || lower.ends_with(".ini") { return "config" }
+    "plain"
+}

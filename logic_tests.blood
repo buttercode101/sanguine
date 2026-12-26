@@ -1,0 +1,55 @@
+namespace sanguine
+
+test "planner routes slash commands" {
+    let run = plan("/term echo hello")
+    assert run.kind == .Run
+    assert run.arg == "echo hello"
+
+    let open = plan("/open main.blood")
+    assert open.kind == .Open
+    assert open.arg == "main.blood"
+
+    let note = plan("/note Ship the prototype")
+    assert note.kind == .Note
+    assert note.arg == "Ship the prototype"
+
+    let done = plan("/done #3")
+    assert done.kind == .Done
+    assert parse_task_id(done.arg) == .Some(3u64)
+}
+
+test "planner turns natural language into actions" {
+    let files = plan("show files")
+    assert files.kind == .Run
+    assert files.arg == "ls -la"
+
+    let notes = plan("open notes")
+    assert notes.kind == .Mode
+    assert notes.arg == "notes"
+
+    let status = plan("show git status")
+    assert status.kind == .Run
+    assert status.arg == "git status"
+
+    let free = plan("what is sanguine")
+    assert free.kind == .Chat
+    assert free.arg == "what is sanguine"
+}
+
+test "mode names round trip" {
+    assert mode_from_name("editor") == .Some(.Editor)
+    assert mode_from_name("shell") == .Some(.Terminal)
+    assert mode_from_name("tasks") == .Some(.Notes)
+    assert mode_from_name("nope") == .None
+    assert mode_name(.Relay) == "Relay"
+}
+
+test "local assistant answers product questions" {
+    let a = answer("how do I share my workspace remotely")
+    assert a.contains("/share")
+    assert answer("").len() > 0
+}
+
+test "concat joins strings" {
+    assert concat("san", "guine") == "sanguine"
+}

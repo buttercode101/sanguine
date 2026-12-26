@@ -1,0 +1,50 @@
+namespace sanguine
+
+test "workspace data round trips through JSON" {
+    let notes = Vec.new<Note>()
+    notes.push(Note { id: 1, text: "ship it", done: false })
+    notes.push(Note { id: 2, text: "write docs", done: true })
+    let data = WorkspaceData { notes, active_file: "main.blood", theme_light: true }
+    let encoded = std.json.encode_pretty(data)
+    let decoded = std.json.decode<WorkspaceData>(encoded)?
+    assert decoded.active_file == "main.blood"
+    assert decoded.theme_light
+    assert decoded.notes.len() == 2
+    assert decoded.notes[0].text == "ship it"
+    assert decoded.notes[1].done
+}
+
+test "shell runner captures output and status" {
+    provide { std.sys.Host } {
+        let ok = run_shell("printf 'hello'", ".")
+        assert ok.ok
+        assert ok.output == "hello"
+        let bad = run_shell("printf 'nope' >&2; exit 7", ".")
+        assert !bad.ok
+        assert bad.exit_code == 7
+        assert bad.output == "nope"
+    }
+}
+
+test "file helpers save and load text" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("sanguine")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("note.txt")?
+        let saved = save_file(path, "hello relay\n")
+        assert saved.ok
+        let loaded = load_file(path)
+        assert loaded.ok
+        assert loaded.text == "hello relay\n"
+    }
+}
+
+test "relay html escapes note text" {
+    let notes = Vec.new<Note>()
+    notes.push(Note { id: 7, text: "<script>alert(1)</script>", done: false })
+    let data = WorkspaceData { notes, active_file: "a&b.blood", theme_light: false }
+    let html = relay_html(data, "<active>", "PAIR-42")
+    assert !html.contains("<script>")
+    assert html.contains("&lt;script&gt;")
+    assert html.contains("PAIR-42")
+}
