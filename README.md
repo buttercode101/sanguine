@@ -98,6 +98,7 @@ Natural-language aliases include `show files`, `where am i`, `git status`, `what
 - `GET /` — HTML dashboard with the active file preview and notes/tasks board.
 - `GET /snapshot.json` — pretty-printed JSON workspace state.
 - `GET /health` — `ok`.
+- `POST /api/write.json` — pair-gated write: `{"action":"note"|"task","text":"..."}` appends a note/task to the workspace and returns the updated workspace JSON (400 for unknown actions or malformed JSON).
 
 Every request re-reads `.sanguine/workspace.json`, so saved changes appear on refresh without IPC. The server binds all interfaces so it can be reached from another machine on a trusted LAN; replace `127.0.0.1` in the displayed URL with this machine's LAN IP. The relay PID is stored in `.sanguine/relay.pid`, and `/share` kills the recorded process when toggling off.
 
@@ -105,7 +106,7 @@ Every request re-reads `.sanguine/workspace.json`, so saved changes appear on re
 
 The dashboard and snapshot are **pair-code gated**. Request the pair code with `?pair=SANG-XXXX-XXXX-XXXX` or the `X-Sanguine-Pair` header. Requests without a valid code receive an unlock page (`401`); `/health` stays open for liveness probes. Responses carry `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, and a restrictive `Content-Security-Policy`. The dashboard auto-refreshes every 3 seconds while keeping the pair token in the URL.
 
-Pair codes are generated from OS entropy at first launch (`SANG-XXXX-XXXX-XXXX`); legacy deterministic codes are upgraded automatically at startup. The relay is still plain HTTP and read-only: it does not provide remote terminal/editor control or TLS. Use it only on trusted networks.
+Pair codes are generated from OS entropy at first launch (`SANG-XXXX-XXXX-XXXX`); legacy deterministic codes are upgraded automatically at startup. The relay is still plain HTTP: it does not provide remote terminal/editor control or TLS. Use it only on trusted networks. Writes are limited to appending a note or task via `POST /api/write.json`.
 
 ## Persistence
 
