@@ -1,7 +1,11 @@
 namespace sanguine
 
-/// Pair code derived from the active document, shared by the TUI header and relay server.
+/// Pair code derived from the persisted workspace identity, with a deterministic fallback for
+/// workspaces created before pair codes were stored.
 pub fn workspace_pair_code(data: WorkspaceData) -> str {
+    if data.pair_code.len() > 0 {
+        return normalize_pair_code(data.pair_code)
+    }
     if data.active_file.len() > 0 {
         derive_pair_code(data.active_file)
     } else {
@@ -9,9 +13,90 @@ pub fn workspace_pair_code(data: WorkspaceData) -> str {
     }
 }
 
-/// Tiny HTTP relay that exposes a live, read-only workspace dashboard from disk. Because every
-/// request re-reads `.sanguine/workspace.json`, edits saved in the TUI show up on refresh without
-/// any shared-memory channel between processes. Plain HTTP only; TLS is intentionally out of scope.
+fn hex_value(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else { .None }
+}
+
+/// Decodes `%XX` escapes in a query value. Pair codes are ASCII; non-ASCII escapes are preserved
+/// literally rather than corrupting UTF-8.
+fn decode_query_value(raw: str) -> str {
+    let out = std.text.with_capacity(raw.len())
+    let bs: [u8] = raw
+    let i = 0u64
+    while i < bs.len() {
+        let b = bs[i]
+        if b == '%' && i + 2u64 < bs.len() {
+            match hex_value(bs[i + 1u64]) {
+                .Some(hi) => match hex_value(bs[i + 2u64]) {
+                    .Some(lo) => {
+                        let v = (hi << 4u8) | lo
+                        if v < 128u8 {
+                            std.text.push_byte(mut out, v)
+                        } else {
+                            std.text.push(mut out, raw[i..i + 3u64])
+                        }
+                        i += 3u64
+                    },
+                    .None => {
+                        std.text.push(mut out, raw[i..i + 1u64])
+                        i += 1u64
+                    },
+                },
+                .None => {
+                    std.text.push(mut out, raw[i..i + 1u64])
+                    i += 1u64
+                },
+            }
+        } else if b == '+' {
+            std.text.push(mut out, " ")
+            i += 1u64
+        } else {
+            std.text.push(mut out, raw[i..i + 1u64])
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Extracts one query parameter from a raw `?`-less query string.
+pub fn query_value(query: str, key: str) -> str {
+    let bs: [u8] = query
+    let start = 0u64
+    while start <= bs.len() {
+        let end = start
+        while end < bs.len() && bs[end] != '&' { end += 1u64 }
+        let pair = query[start..end]
+        let pbs: [u8] = pair
+        let eq = 0u64
+        while eq < pbs.len() && pbs[eq] != '=' { eq += 1u64 }
+        if eq < pbs.len() && decode_query_value(pair[0..eq].clone()) == key {
+            return decode_query_value(pair[eq + 1u64..].clone())
+        }
+        if end >= bs.len() { break }
+        start = end + 1u64
+    }
+    "".clone()
+}
+
+fn token_matches(token: str, expected: str) -> bool {
+    let t = token.trim().upper()
+    t.len() > 0 && t == expected
+}
+
+fn harden(move r: http.Response) -> http.Response {
+    r.with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Cache-Control", "no-store")
+        .with_header("Referrer-Policy", "no-referrer")
+        .with_header("X-Frame-Options", "DENY")
+        .with_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+}
+
+/// Tiny HTTP relay that exposes a pair-code-gated live workspace dashboard from disk. Every
+/// request re-reads `.sanguine/workspace.json`, so saved edits appear on refresh without IPC.
+/// Plain HTTP only; TLS is intentionally out of scope.
 layer RelayApp: http.App needs { std.sys.Fs } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", 0u32)?
@@ -21,21 +106,43 @@ layer RelayApp: http.App needs { std.sys.Fs } {
 
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(answer) {
-            return answer
+            return harden(answer)
         }
+        if req.route_id == 2u32 {
+            return harden(http.Response.text(200u16, "ok\n"))
+        }
+        let header_token = req.header("X-Sanguine-Pair") ?? ""
+        let query_bytes: [u8] = req.query()
+        let query_text = std.text.from_utf8_lossy(query_bytes)
+        let query_token = query_value(query_text, "pair")
+        let token = if header_token.len() > 0 { header_token } else { query_token }
+        let data = load_workspace()
+        let expected = workspace_pair_code(data)
+        let authed = token_matches(token, expected)
         match req.route_id {
             0u32 => {
-                let data = load_workspace()
-                let page = relay_html(data, data.active_file, workspace_pair_code(data))
-                http.Response.text(200u16, page).with_content_type("text/html; charset=utf-8")
+                if !authed {
+                    let page = relay_unlock_html(token.trim().len() > 0)
+                    return harden(http.Response.text(401u16, page).with_content_type("text/html; charset=utf-8"))
+                }
+                let active_text = if data.active_file.len() > 0 {
+                    let loaded = load_file(data.active_file)
+                    if loaded.ok { loaded.text } else { "" }
+                } else {
+                    ""
+                }
+                let page = relay_html(data, data.active_file, active_text, walk_files(), expected)
+                harden(http.Response.text(200u16, page).with_content_type("text/html; charset=utf-8"))
             },
             1u32 => {
-                let data = load_workspace()
+                if !authed {
+                    let body = "{\"error\":\"pair code required\",\"hint\":\"send ?pair=SANG-XXXX or X-Sanguine-Pair\"}\n"
+                    return harden(http.Response.text(401u16, body).with_content_type("application/json; charset=utf-8"))
+                }
                 let body = std.json.encode_pretty(data)
-                http.Response.text(200u16, body).with_content_type("application/json; charset=utf-8")
+                harden(http.Response.text(200u16, body).with_content_type("application/json; charset=utf-8"))
             },
-            2u32 => http.Response.text(200u16, "ok\n"),
-            _ => http.Response.status(404u16),
+            _ => harden(http.Response.status(404u16)),
         }
     }
 }

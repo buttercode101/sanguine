@@ -16,6 +16,11 @@ pub enum IntentKind {
     Share,
     Pair,
     Theme,
+    Close,
+    Palette,
+    Find,
+    Goto,
+    Clear,
     Chat,
 }
 
@@ -66,6 +71,10 @@ pub struct WorkspaceData {
     pub notes: Vec<Note>
     pub active_file: str
     pub theme_light: bool = false
+    pub pair_code: str = ""
+    pub open_files: Vec<str> = Vec.new()
+    pub history: Vec<str> = Vec.new()
+    pub version: u32 = 2
 }
 
 /// Joins two display strings without relying on `+` (Blood strings are immutable buffers).
@@ -176,6 +185,27 @@ pub fn plan(raw: str) -> Intent {
     }
     if has_prefix(s, "/pair ") {
         return make(.Pair, after_prefix(s, "/pair "), "Pair remote client")
+    }
+    if s == "/close" || s == "close file" {
+        return make(.Close, "", "Close active buffer")
+    }
+    if s == "/close!" || s == "/discard" {
+        return make(.Close, "force", "Discard and close active buffer")
+    }
+    if has_prefix(s, "/palette ") {
+        return make(.Palette, after_prefix(s, "/palette "), "Open command palette")
+    }
+    if s == "/palette" || s == "/files" || s == "/commands" {
+        return make(.Palette, "", "Open command palette")
+    }
+    if has_prefix(s, "/find ") {
+        return make(.Find, after_prefix(s, "/find "), "Find in file")
+    }
+    if has_prefix(s, "/goto ") {
+        return make(.Goto, after_prefix(s, "/goto "), "Go to line")
+    }
+    if s == "/clear" {
+        return make(.Clear, "", "Clear terminal log")
     }
     if s == "/theme" || s == "toggle theme" {
         return make(.Theme, "", "Toggle theme")
@@ -340,20 +370,55 @@ pub fn derive_pair_code(seed: str) -> str {
 }
 
 pub fn help_lines() -> Vec<str> {
-    let out = Vec.with_capacity<str>(14)
+    let out = Vec.with_capacity<str>(20)
     out.push("/help                       show this reference")
-    out.push("/term <cmd>  or  !<cmd>     run a shell command in the workspace")
-    out.push("/open <path>                open a file in the editor")
-    out.push("/new <path>                 create and open a file")
+    out.push("/term <cmd>  or  !<cmd>     run a shell command (120s timeout)")
+    out.push("/open <path>  /new <path>   open or create a file in a buffer")
+    out.push("/close  /close!             close active buffer (or discard changes)")
     out.push("/save                       save the active editor buffer")
-    out.push("/note <text>                append a note")
-    out.push("/todo <text>                add a task")
-    out.push("/done <id>                  toggle a task by id")
-    out.push("/mode editor|terminal|notes|relay")
-    out.push("/share                      start or stop the remote relay dashboard")
+    out.push("/palette [query]            fuzzy files and commands  (Ctrl+P / F2)")
+    out.push("/find <text>                jump to next match in the buffer  (F3 repeats)")
+    out.push("/goto <line>                jump to a line in the active buffer")
+    out.push("/note <text>  /todo <text>  capture a note or task")
+    out.push("/done <id>                  toggle a note/task by id")
+    out.push("/mode editor|terminal|notes|relay   switch workspace")
+    out.push("/share                      start or stop the remote relay")
     out.push("/pair <code>                verify the workspace pair code")
-    out.push("/theme                      switch dark / light")
+    out.push("/theme  /clear              toggle theme / clear terminal log")
     out.push("")
+    out.push("Editor: Tab/Esc focus bar · Ctrl+S save · Ctrl+Z/Ctrl+Y undo/redo")
+    out.push("        Ctrl+Left/Right word move · Ctrl+Backspace delete word")
+    out.push("Buffers: Alt+Left/Right or Ctrl+PageUp/PageDown switch · Alt+W close")
     out.push("Natural language: show files | run tests | git status | open notes | where am i")
     out
+}
+
+/// Static command entries shown in the fuzzy palette alongside workspace files.
+pub fn command_catalog() -> Vec<PaletteCommand> {
+    let out = Vec.with_capacity<PaletteCommand>(18)
+    out.push(PaletteCommand { label: "command: Open file…".clone(), query: "/open ".clone() })
+    out.push(PaletteCommand { label: "command: New file…".clone(), query: "/new ".clone() })
+    out.push(PaletteCommand { label: "command: Save buffer".clone(), query: "/save".clone() })
+    out.push(PaletteCommand { label: "command: Close buffer".clone(), query: "/close".clone() })
+    out.push(PaletteCommand { label: "command: Add note…".clone(), query: "/note ".clone() })
+    out.push(PaletteCommand { label: "command: Add task…".clone(), query: "/todo ".clone() })
+    out.push(PaletteCommand { label: "command: Toggle theme".clone(), query: "/theme".clone() })
+    out.push(PaletteCommand { label: "command: Go to line…".clone(), query: "/goto ".clone() })
+    out.push(PaletteCommand { label: "command: Find in file…".clone(), query: "/find ".clone() })
+    out.push(PaletteCommand { label: "command: Open editor".clone(), query: "/mode editor".clone() })
+    out.push(PaletteCommand { label: "command: Open terminal".clone(), query: "/mode terminal".clone() })
+    out.push(PaletteCommand { label: "command: Open notes & tasks".clone(), query: "/mode notes".clone() })
+    out.push(PaletteCommand { label: "command: Open relay".clone(), query: "/mode relay".clone() })
+    out.push(PaletteCommand { label: "command: Toggle remote relay".clone(), query: "/share".clone() })
+    out.push(PaletteCommand { label: "command: Clear terminal log".clone(), query: "/clear".clone() })
+    out.push(PaletteCommand { label: "command: Run tests".clone(), query: "run tests".clone() })
+    out.push(PaletteCommand { label: "command: Show files".clone(), query: "show files".clone() })
+    out.push(PaletteCommand { label: "command: Show git status".clone(), query: "git status".clone() })
+    out
+}
+
+@derive(Eq, Show)
+pub struct PaletteCommand {
+    pub label: str
+    pub query: str
 }

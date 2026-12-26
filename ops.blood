@@ -1,5 +1,9 @@
 namespace sanguine
 
+pub const MAX_FILE_BYTES: u64 = 2_097_152u64
+pub const SHELL_TIMEOUT_MS: u64 = 120_000u64
+pub const MAX_WALK_FILES: u64 = 400u64
+
 pub struct FileLoad {
     pub ok: bool
     pub text: str
@@ -18,23 +22,41 @@ pub struct ShellResult {
     pub elapsed_ms: u64
 }
 
-/// Lists one directory as Sanguine's sidebar model. Unreadable directories become an empty list.
+/// Lists one directory as Sanguine's sidebar model, directories first then files. Unreadable
+/// directories become an empty list.
 pub fn list_dir(dir: str) -> Vec<FileEntry> needs { std.sys.Fs } {
     let out = Vec.with_capacity<FileEntry>(24)
     let entries = try { std.sys.Fs.list(dir)? } catch { _ => return out }
+    // Two passes keep the sidebar deterministic without depending on host readdir order.
     for entry in entries {
-        let kind: EntryKind = if entry.kind is .Dir { .Dir } else { .File }
-        if entry.name == ".sanguine" { continue }
-        out.push(FileEntry { name: entry.name.clone(), kind })
+        if entry.kind is .Dir {
+            if entry.name == ".sanguine" || entry.name == ".git" { continue }
+            out.push(FileEntry { name: entry.name.clone(), kind: .Dir })
+        }
+    }
+    for entry in entries {
+        if !(entry.kind is .Dir) {
+            if entry.name == ".sanguine" || entry.name == ".git" { continue }
+            out.push(FileEntry { name: entry.name.clone(), kind: .File })
+        }
     }
     out
 }
 
+/// Loads a text file with a hard size cap so a giant artifact cannot stall or exhaust the TUI.
 pub fn load_file(path: str) -> FileLoad needs { std.sys.Fs } {
     if path.len() == 0 {
         return FileLoad { ok: false, text: "", message: "No file selected. Use /open <path> or /new <path>." }
     }
-    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return FileLoad { ok: false, text: "", message: "Could not read $path as UTF-8 text." } }
+    let bytes = try { std.sys.Fs.read_regular_bounded(path, MAX_FILE_BYTES + 1u64)? } catch { _ => 
+        return FileLoad { ok: false, text: "", message: "Could not read $path." }
+    }
+    if bytes.len() > MAX_FILE_BYTES {
+        return FileLoad { ok: false, text: "", message: "$path is larger than the 2 MiB editor limit." }
+    }
+    let text = try { bytes.into_str()? } catch { _ =>
+        return FileLoad { ok: false, text: "", message: "$path is not valid UTF-8 text." }
+    }
     FileLoad { ok: true, text, message: "Opened $path" }
 }
 
@@ -47,7 +69,7 @@ pub fn save_file(path: str, text: str) -> FileSave needs { std.sys.Fs } {
         if parent.len() > 0 && parent != "." && parent != "/" {
             std.sys.Fs.make_dir_all(parent)?
         }
-        std.sys.write_text(path, text)?
+        std.sys.Fs.write_atomic(path, text)?
         true
     } catch {
         _ => false
@@ -59,7 +81,40 @@ pub fn save_file(path: str, text: str) -> FileSave needs { std.sys.Fs } {
     }
 }
 
-/// Runs a shell command in `cwd` and captures stdout, stderr, status, and elapsed milliseconds.
+fn skip_walk_name(name: str) -> bool {
+    name == ".git" || name == ".sanguine" || name == ".blood" || name == ".cache"
+        || name == "node_modules" || name == "target" || name == "dist" || name == "build"
+        || name == ".next" || name == ".vercel" || name == ".wrangler"
+}
+
+fn walk_into(dir: str, prefix: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth >= 6u64 || out.len() >= MAX_WALK_FILES { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return }
+    for entry in entries {
+        if out.len() >= MAX_WALK_FILES { return }
+        if skip_walk_name(entry.name) { continue }
+        let rel = if prefix.len() == 0 {
+            entry.name.clone()
+        } else {
+            concat(concat(prefix, "/"), entry.name)
+        }
+        if entry.kind is .Dir {
+            walk_into(concat(concat(dir, "/"), entry.name), rel, depth + 1u64, mut out)
+        } else {
+            out.push(rel)
+        }
+    }
+}
+
+/// Recursively discovers workspace files for the fuzzy palette, skipping build/VCS/state
+/// directories and stopping at a bounded count.
+pub fn walk_files() -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.with_capacity<str>(64)
+    walk_into(".", "", 0u64, mut out)
+    out
+}
+
+/// Runs a shell command in `cwd` with a 120s timeout and captures output, status, and elapsed ms.
 pub fn run_shell(command: str, cwd: str) -> ShellResult needs { std.sys.Process } {
     let cmd = std.sys.command("sh")
     std.sys.arg(mut cmd, "-c")
@@ -67,17 +122,23 @@ pub fn run_shell(command: str, cwd: str) -> ShellResult needs { std.sys.Process 
     if cwd.len() > 0 {
         std.sys.in_dir(mut cmd, cwd)
     }
+    std.sys.timeout(mut cmd, SHELL_TIMEOUT_MS * 1_000_000u64)
     let got: Option<std.sys.Output> = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { _ => Option.None }
     let out = match got {
         .Some(value) => value,
-        .None => return ShellResult { ok: false, output: "Could not start shell process.", exit_code: -1, elapsed_ms: 0 },
+        .None => return ShellResult {
+            ok: false,
+            output: "Command timed out after 120s or could not start.".clone(),
+            exit_code: -1,
+            elapsed_ms: 0u64,
+        },
     }
     let code = match out.status {
         .Code { code } => code.to_i64(),
         .Signal { number } => -number.to_i64(),
         .Unknown => -1,
     }
-    let ok = code == 0
+    let ok = code == 0 && !out.timed_out
     let body = std.text.with_capacity(out.stdout.len() + out.stderr.len() + 64)
     std.text.push(mut body, out.stdout)
     if out.stderr.len() > 0 {
@@ -96,42 +157,178 @@ pub fn run_shell(command: str, cwd: str) -> ShellResult needs { std.sys.Process 
     ShellResult { ok, output: body, exit_code: code, elapsed_ms: out.elapsed_ms }
 }
 
-/// Renders the workspace as a portable HTML snapshot for the relay page / offline handoff.
-pub fn relay_html(data: WorkspaceData, active_file: str, pair_code: str) -> str {
-    let out = std.text.with_capacity(4096)
-    std.text.push(mut out, "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Sanguine Relay</title><style>body{margin:0;background:#0b0d12;color:#e7ecf3;font:15px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}header{padding:20px 28px;background:#121724;border-bottom:1px solid #263149}h1{margin:0;font-size:20px;letter-spacing:.08em;color:#ff5d6c}main{max-width:880px;margin:0 auto;padding:24px}.card{background:#121724;border:1px solid #263149;border-radius:12px;padding:18px 20px;margin:14px 0}.tag{color:#7ee787}.todo{color:#ffd166}.done{color:#5b6475;text-decoration:line-through}code{color:#8ab4ff}footer{color:#77839b;padding:20px 28px}</style></head><body><header><h1>SANGUINE RELAY</h1><div>Live workspace snapshot &middot; pair code <code>")
-    std.text.push(mut out, pair_code)
-    std.text.push(mut out, "</code></div></header><main><div class=\"card\"><b>Active file</b><br><code>")
-    std.text.push(mut out, active_file)
-    std.text.push(mut out, "</code></div><div class=\"card\"><b>Notes</b>")
-    let n = data.notes.len()
-    if n == 0 { std.text.push(mut out, "<p>No notes yet.</p>") }
-    for i in 0..n {
-        let item = data.notes[i]
-        if item.done {
-            std.text.push(mut out, "<p class=\"done\">")
-        } else {
-            std.text.push(mut out, "<p class=\"todo\">")
+/// A bounded, line-oriented preview for dashboards so huge files stay responsive.
+pub fn preview_lines(text: str, max_lines: u64, max_bytes: u64) -> (str, bool) {
+    let out = std.text.with_capacity(max_bytes + 64u64)
+    let bs: [u8] = text
+    let limit = if bs.len() > max_bytes { max_bytes } else { bs.len() }
+    let cut = limit
+    while cut > 0u64 && cut < bs.len() && (bs[cut] & 0xC0u8) == 0x80u8 { cut -= 1u64 }
+    let part = text[0..cut]
+    let lines = 0u64
+    let i = 0u64
+    let pbs: [u8] = part
+    while lines < max_lines && i < pbs.len() {
+        if pbs[i] == '\n' {
+            lines += 1u64
+            if lines >= max_lines { break }
         }
-        std.text.push(mut out, "#${item.id} ")
-        push_html_escaped(mut out, item.text)
-        std.text.push(mut out, "</p>")
+        i += 1u64
     }
-    std.text.push(mut out, "</div></main><footer>Generated locally by Sanguine. No cloud dependency.</footer></body></html>")
+    std.text.push(mut out, part[0..i])
+    (out, cut < bs.len() || i < pbs.len())
+}
+
+fn push_int(mut out: str, value: u64) {
+    std.text.push(mut out, std.text.show(value))
+}
+
+fn relay_style(mut out: str) {
+    std.text.push(mut out, "<style>:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;background:#070a10;color:#e8edf5;font:15px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}header{padding:22px 28px;background:#0e1422;border-bottom:1px solid #24304a;display:flex;gap:16px;align-items:center;flex-wrap:wrap}h1{margin:0;font-size:20px;letter-spacing:.1em;color:#ff5d6c}.live{color:#7ee787;border:1px solid #2e5b3f;background:#0d2416;border-radius:999px;padding:2px 10px;font-size:12px}.pair{margin-left:auto;color:#ffd166;border:1px solid #4b3d1f;border-radius:8px;padding:4px 10px}main{max-width:1000px;margin:0 auto;padding:22px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}.card{background:#0e1422;border:1px solid #24304a;border-radius:14px;padding:16px 18px;margin:14px 0}.stat strong{display:block;font-size:24px;color:#8ab4ff}.stat span{color:#8d99af;font-size:12px;text-transform:uppercase;letter-spacing:.08em}.row{display:flex;gap:8px;align-items:baseline;padding:4px 0}.tag{color:#ffd166}.done{color:#6b768a;text-decoration:line-through}.note{color:#e8edf5}.muted{color:#8d99af}.badge{font-size:11px;border-radius:5px;padding:1px 6px;background:#1a2438;color:#8ab4ff}pre{margin:0;background:#080c14;border:1px solid #1d2940;border-radius:10px;padding:14px;overflow:auto;max-height:440px;white-space:pre;color:#cfd9e8}code{color:#8ab4ff}a{color:#8ab4ff;text-decoration:none}input{background:#080c14;border:1px solid #2a3854;color:#e8edf5;border-radius:8px;padding:10px 12px;font:inherit}button{background:#ff5d6c;color:#12060a;border:0;border-radius:8px;padding:10px 16px;font:inherit;font-weight:700;cursor:pointer}.error{color:#ff7b86}.rowline{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}.filelist{columns:2;column-gap:28px}.filelist div{break-inside:avoid;color:#b7c4d8}footer{color:#73809a;padding:22px 28px;text-align:center}</style>")
+}
+
+fn relay_head(mut out: str, title: str) {
+    std.text.push(mut out, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>")
+    std.text.push(mut out, title)
+    std.text.push(mut out, "</title>")
+    relay_style(mut out)
+    std.text.push(mut out, "</head><body>")
+}
+
+/// Locked landing page for visitors without a valid pair code. The form submits the code as
+/// `?pair=`; the code itself is never disclosed here.
+pub fn relay_unlock_html(wrong: bool) -> str {
+    let out = std.text.with_capacity(2048)
+    relay_head(mut out, "Sanguine Relay · Locked")
+    std.text.push(mut out, "<header><h1>SANGUINE RELAY</h1><span class=\"muted\">remote workspace access</span></header><main><div class=\"card\" style=\"max-width:460px;margin:60px auto\"><b>Pair code required</b><p class=\"muted\">Enter the SANG-XXXX code shown in the Sanguine header or Relay workspace.</p>")
+    if wrong {
+        std.text.push(mut out, "<p class=\"error\">That pair code did not match this workspace.</p>")
+    }
+    std.text.push(mut out, "<form method=\"get\" action=\"/\"><div style=\"display:flex;gap:10px;flex-wrap:wrap\"><input name=\"pair\" autocomplete=\"off\" placeholder=\"SANG-0000\" aria-label=\"Pair code\"><button type=\"submit\">Unlock</button></div></form></div></main><footer>Generated locally by Sanguine. No cloud dependency.</footer></body></html>")
     out
 }
 
-/// Minimal HTML escaping for relay output; keeps page structure intact for arbitrary note text.
+/// Renders the authenticated live workspace dashboard. Auto-refresh keeps the pair token in the
+/// URL so the dashboard stays unlocked while the user watches notes, tasks, and the active file.
+pub fn relay_html(data: WorkspaceData, active_file: str, active_text: str, files: Vec<str>, pair_code: str) -> str {
+    let out = std.text.with_capacity(8192)
+    relay_head(mut out, "Sanguine Relay")
+    std.text.push(mut out, "<meta http-equiv=\"refresh\" content=\"3;url=/?pair=")
+    push_html_escaped(mut out, pair_code)
+    std.text.push(mut out, "\">")
+    std.text.push(mut out, "</head><body><header><h1>SANGUINE RELAY</h1><span class=\"live\">● LIVE</span><span class=\"muted\">auto-refresh · 3s</span><span class=\"pair\">pair ")
+    push_html_escaped(mut out, pair_code)
+    std.text.push(mut out, "</span></header><main>")
+
+    let tasks = task_count(data.notes)
+    let done = done_count(data.notes)
+    let notes_count = data.notes.len() - tasks
+    std.text.push(mut out, "<div class=\"grid\"><div class=\"card stat\"><strong>")
+    push_int(mut out, notes_count)
+    std.text.push(mut out, "</strong><span>notes</span></div><div class=\"card stat\"><strong>")
+    push_int(mut out, tasks - done)
+    std.text.push(mut out, "</strong><span>open tasks</span></div><div class=\"card stat\"><strong>")
+    push_int(mut out, done)
+    std.text.push(mut out, "</strong><span>completed</span></div><div class=\"card stat\"><strong>")
+    push_int(mut out, files.len())
+    std.text.push(mut out, "</strong><span>workspace files</span></div></div>")
+
+    std.text.push(mut out, "<div class=\"card\"><div class=\"rowline\"><b>Active file</b><span class=\"badge\">")
+    let active_label = if active_file.len() > 0 { active_file } else { "(none)" }
+    push_html_escaped(mut out, active_label)
+    std.text.push(mut out, "</span></div>")
+    if active_file.len() == 0 {
+        std.text.push(mut out, "<p class=\"muted\">Open a file in Sanguine to preview it here.</p>")
+    } else if active_text.len() == 0 {
+        std.text.push(mut out, "<p class=\"muted\">The active file is empty or not readable as UTF-8.</p>")
+    } else {
+        let (preview, clipped) = preview_lines(active_text, 160u64, 16000u64)
+        std.text.push(mut out, "<pre>")
+        push_html_escaped(mut out, preview)
+        std.text.push(mut out, "</pre>")
+        if clipped {
+            std.text.push(mut out, "<p class=\"muted\">Preview clipped to the first 160 lines / 16 KB.</p>")
+        }
+    }
+    std.text.push(mut out, "</div>")
+
+    std.text.push(mut out, "<div class=\"card\"><b>Tasks</b>")
+    let task_rows = 0u64
+    for i in 0..data.notes.len() {
+        let item = data.notes[i]
+        if !item.task { continue }
+        task_rows += 1u64
+        if item.done {
+            std.text.push(mut out, "<div class=\"row done\"><span>☑</span><span class=\"tag\">#")
+        } else {
+            std.text.push(mut out, "<div class=\"row\"><span>☐</span><span class=\"tag\">#")
+        }
+        push_int(mut out, item.id)
+        std.text.push(mut out, "</span><span>")
+        push_html_escaped(mut out, item.text)
+        std.text.push(mut out, "</span></div>")
+    }
+    if task_rows == 0 { std.text.push(mut out, "<p class=\"muted\">No tasks yet. Add one with /todo in Sanguine.</p>") }
+    std.text.push(mut out, "</div>")
+
+    std.text.push(mut out, "<div class=\"card\"><b>Notes</b>")
+    let note_rows = 0u64
+    for i in 0..data.notes.len() {
+        let item = data.notes[i]
+        if item.task { continue }
+        note_rows += 1u64
+        std.text.push(mut out, "<div class=\"row\"><span class=\"tag\">#")
+        push_int(mut out, item.id)
+        std.text.push(mut out, "</span><span class=\"note\">")
+        push_html_escaped(mut out, item.text)
+        std.text.push(mut out, "</span></div>")
+    }
+    if note_rows == 0 { std.text.push(mut out, "<p class=\"muted\">No notes yet. Add one with /note in Sanguine.</p>") }
+    std.text.push(mut out, "</div>")
+
+    if files.len() > 0 {
+        std.text.push(mut out, "<div class=\"card\"><b>Workspace files</b><div class=\"filelist\" style=\"margin-top:8px\">")
+        let shown = if files.len() > 48u64 { 48u64 } else { files.len() }
+        for i in 0..shown {
+            std.text.push(mut out, "<div>")
+            push_html_escaped(mut out, files[i])
+            std.text.push(mut out, "</div>")
+        }
+        std.text.push(mut out, "</div>")
+        if files.len() > shown {
+            std.text.push(mut out, "<p class=\"muted\">+")
+            push_int(mut out, files.len() - shown)
+            std.text.push(mut out, " more files</p>")
+        }
+        std.text.push(mut out, "</div>")
+    }
+
+    std.text.push(mut out, "<p class=\"muted\">Read-only snapshot · <a href=\"/snapshot.json?pair=")
+    push_html_escaped(mut out, pair_code)
+    std.text.push(mut out, "\">JSON snapshot</a> · <a href=\"/health\">health</a> · theme ")
+    std.text.push(mut out, if data.theme_light { "light" } else { "dark" })
+    std.text.push(mut out, "</p></main><footer>Generated locally by Sanguine. No cloud dependency.</footer></body></html>")
+    out
+}
+
+/// HTML escaping for untrusted workspace text and attributes. Escapes only ASCII metacharacters
+/// and copies all other bytes in contiguous chunks so multi-byte UTF-8 is never split.
 pub fn push_html_escaped(mut out: str, text: str) {
     let bs: [u8] = text
+    let chunk = 0u64
     for i in 0..bs.len() {
         let c = bs[i]
-        if c == '&' { std.text.push(mut out, "&amp;") }
-        else if c == '<' { std.text.push(mut out, "&lt;") }
-        else if c == '>' { std.text.push(mut out, "&gt;") }
-        else if c == '"' { std.text.push(mut out, "&quot;") }
-        else { std.text.push(mut out, text[i..i + 1]) }
+        if c == '&' || c == '<' || c == '>' || c == '"' || c == '\'' {
+            if i > chunk { std.text.push(mut out, text[chunk..i]) }
+            if c == '&' { std.text.push(mut out, "&amp;") }
+            else if c == '<' { std.text.push(mut out, "&lt;") }
+            else if c == '>' { std.text.push(mut out, "&gt;") }
+            else if c == '"' { std.text.push(mut out, "&quot;") }
+            else { std.text.push(mut out, "&#39;") }
+            chunk = i + 1u64
+        }
     }
+    if chunk < bs.len() { std.text.push(mut out, text[chunk..]) }
 }
 
 /// POSIX single-quote escaping for spawning our own binary from a shell one-liner.
@@ -175,23 +372,33 @@ pub fn start_relay(port: u16) -> (bool, u64, str) needs { std.sys.Fs, std.sys.Pr
     if !made { return (false, 0u64, "Could not create .sanguine directory.".clone()) }
     let exe = try { std.sys.Process.self_path()? } catch { _ => "sanguine".clone() }
     let q = shell_quote(exe)
-    let script = "setsid $q relay --port ${port} >/dev/null 2>&1 & echo $! > $RELAY_PID_FILE"
+    let script = "rm -f $RELAY_PID_FILE; setsid $q relay --port ${port} </dev/null >/dev/null 2>&1 & echo $! > $RELAY_PID_FILE"
     let started = run_shell(script, ".")
     if !started.ok {
         return (false, 0u64, started.output)
     }
     let pid = read_relay_pid() ?? 0u64
     if pid == 0 { return (false, 0u64, "Relay did not report a PID.".clone()) }
-    let health = run_shell("sleep 0.25 && kill -0 $pid", ".")
+    let health = run_shell("sleep 0.35 && kill -0 $pid", ".")
     if !health.ok {
+        let _ = run_shell("rm -f $RELAY_PID_FILE", ".")
         return (false, 0u64, "Relay exited immediately (port ${port} may be busy).".clone())
     }
-    (true, pid, "Relay listening on http://127.0.0.1:${port}".clone())
+    (true, pid, "Relay listening on http://127.0.0.1:${port} (pair-gated).".clone())
 }
 
-/// Stops a relay child by PID and returns whether it was signalled.
+/// Stops a relay child by PID, waits briefly for exit, escalates if needed, and clears the PID file.
 pub fn stop_relay(pid: u64) -> bool needs { std.sys.Process } {
     if pid == 0 { return false }
-    let r = run_shell("kill $pid 2>/dev/null || true", ".")
+    let script = "kill $pid 2>/dev/null || true; i=0; while kill -0 $pid 2>/dev/null && [ $$i -lt 40 ]; do sleep 0.05; i=$$((i+1)); done; kill -9 $pid 2>/dev/null || true; rm -f $RELAY_PID_FILE"
+    let r = run_shell(script, ".")
     r.ok
+}
+
+/// Clears a stale relay PID file left by a dead process.
+pub fn clear_stale_relay_pid() needs { std.sys.Fs, std.sys.Process } {
+    let pid = read_relay_pid() ?? 0u64
+    if pid > 0 && !process_alive(pid) {
+        let _ = run_shell("rm -f $RELAY_PID_FILE", ".")
+    }
 }

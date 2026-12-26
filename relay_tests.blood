@@ -1,18 +1,55 @@
 namespace sanguine
 
-test "relay app serves dashboard, snapshot and health" {
+fn body_text(resp: http.Response) -> str {
+    match resp.body {
+        .Text(s) => s.clone(),
+        _ => "".clone(),
+    }
+}
+
+test "relay gates dashboard and snapshot behind the pair code" {
     provide { std.sys.Host, RelayApp } {
+        let expected = workspace_pair_code(load_workspace())
+
         let home = http.call(.Get, "/")
-        assert home.status == 200
-        assert home.content_type.contains("text/html")
-        let page = match home.body {
-            .Text(s) => s,
-            _ => "",
-        }
+        assert home.status == 401
+        let locked = body_text(home)
+        assert locked.contains("Pair code required")
+        assert !locked.contains("● LIVE")
+        assert home.header("X-Content-Type-Options") is Some("nosniff")
+        assert home.header("X-Frame-Options") is Some("DENY")
+        assert home.header("Cache-Control") is Some("no-store")
+
+        let wrong = http.call(.Get, "/?pair=SANG-0000")
+        assert wrong.status == 401
+        assert body_text(wrong).contains("did not match")
+
+        let query_home = http.call(.Get, "/?pair=${expected}")
+        assert query_home.status == 200
+        assert query_home.content_type.contains("text/html")
+        let page = body_text(query_home)
         assert page.contains("SANGUINE RELAY")
+        assert page.contains("http-equiv=\"refresh\"")
+        assert page.contains(expected)
+
+        let header_home = http.call(.Get, "/", "X-Sanguine-Pair: ${expected}\r\n")
+        assert header_home.status == 200
+
+        let denied = http.call(.Get, "/snapshot.json")
+        assert denied.status == 401
+        assert denied.content_type.contains("application/json")
+        assert body_text(denied).contains("pair code required")
+
+        let snapshot = http.call(.Get, "/snapshot.json?pair=${expected}")
+        assert snapshot.status == 200
+        assert snapshot.content_type.contains("application/json")
+        let decoded = std.json.decode<WorkspaceData>(body_text(snapshot))?
+        assert decoded.version == WORKSPACE_VERSION
 
         let health = http.call(.Get, "/health")
         assert health.status == 200
+        assert body_text(health) == "ok\n"
+        assert health.header("Cache-Control") is Some("no-store")
 
         let missing = http.call(.Get, "/nope")
         assert missing.status == 404
@@ -20,9 +57,33 @@ test "relay app serves dashboard, snapshot and health" {
 }
 
 test "workspace pair code is deterministic" {
-    let data = WorkspaceData { notes: Vec.new(), active_file: "main.blood", theme_light: false }
+    let data = WorkspaceData {
+        notes: Vec.new(),
+        active_file: "main.blood".clone(),
+        theme_light: false,
+        pair_code: "".clone(),
+        open_files: Vec.new(),
+        history: Vec.new(),
+        version: WORKSPACE_VERSION,
+    }
     let a = workspace_pair_code(data)
     let b = workspace_pair_code(data)
     assert a == b
     assert a.starts_with("SANG-")
+}
+
+test "query parser decodes pair values" {
+    assert query_value("pair=SANG-ABCD&x=1", "pair") == "SANG-ABCD"
+    assert query_value("x=1&pair=sang%2Dabcd", "pair") == "sang-abcd"
+    assert query_value("a+b=c+d", "a b") == "c d"
+    assert query_value("other=1", "pair") == ""
+}
+
+test "relay unlock page escapes and hides the pair code" {
+    let page = relay_unlock_html(false)
+    assert page.contains("Pair code required")
+    assert !page.contains("● LIVE")
+    assert !page.contains("did not match")
+    let wrong = relay_unlock_html(true)
+    assert wrong.contains("did not match")
 }

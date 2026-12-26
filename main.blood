@@ -1,6 +1,7 @@
 namespace sanguine
 
 const DEFAULT_RELAY_PORT: u16 = 8787u16
+const APP_VERSION: str = "0.2.0"
 
 fn cli_first_arg() -> str needs { std.sys.Env } {
     match std.sys.Env.arg(0) {
@@ -36,8 +37,13 @@ fn cli_port() -> u16 needs { std.sys.Env } {
 }
 
 fn print_usage() needs { std.sys.Stdio } {
-    let usage = "Sanguine — local terminal, editor, notes, intent bar, and relay\n\nUsage:\n  sanguine                  launch the TUI workspace\n  sanguine relay [--port N] start the HTTP relay dashboard (default 8787)\n  sanguine --help           show this help\n"
+    let usage = "Sanguine $APP_VERSION — local terminal, editor, notes, intent bar, and relay\n\nUsage:\n  sanguine                  launch the TUI workspace\n  sanguine relay [--port N] start the HTTP relay dashboard (default $DEFAULT_RELAY_PORT)\n  sanguine snapshot          print the workspace JSON snapshot\n  sanguine pair              print the workspace pair code\n  sanguine doctor            check workspace health\n  sanguine --version         show version\n  sanguine --help           show this help\n"
     let _ = try { std.sys.Stdio.write_out(usage)? } catch { _ => () }
+}
+
+fn print_version() needs { std.sys.Stdio } {
+    let line = "Sanguine $APP_VERSION (Blood workspace suite)\n"
+    let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
 }
 
 fn run_relay(port: u16) -> u8 needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process } {
@@ -50,7 +56,7 @@ fn run_relay(port: u16) -> u8 needs { http.App, std.sys.Net, std.sys.Poll, std.s
     if served { 0u8 } else { 4u8 }
 }
 
-fn run_tui() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+fn run_tui() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     let config = tui.RunConfig { title: "Sanguine" }
     let state = new_state()
     let rt = tui.Runtime.new<Msg>(100u16, 30u16, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
@@ -67,6 +73,58 @@ fn run_tui() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, terminal.Ho
     if status == 0 { 0u8 } else { 1u8 }
 }
 
+fn run_snapshot() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let data = load_workspace()
+    let body = std.json.encode_pretty(data)
+    let ok = try { std.sys.Stdio.write_out(body)?; true } catch { _ => false }
+    if ok { 0u8 } else { 1u8 }
+}
+
+fn run_pair() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let data = load_workspace()
+    let code = workspace_pair_code(data)
+    let line = "$code\n"
+    let ok = try { std.sys.Stdio.write_out(line)?; true } catch { _ => false }
+    if ok { 0u8 } else { 1u8 }
+}
+
+fn run_doctor() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let problems: Vec<str> = Vec.new()
+    let loaded = load_workspace()
+    if !is_strong_pair_code(loaded.pair_code) {
+        problems.push("pair code weak or missing (restart Sanguine to regenerate it)")
+    }
+    let pid = read_relay_pid() ?? 0u64
+    let relay_alive = pid > 0u64 && process_alive(pid)
+    let lines_out = Vec.with_capacity<str>(16)
+    lines_out.push("Sanguine $APP_VERSION doctor")
+    let ws_exists = std.sys.Fs.exists(WORKSPACE_FILE) ?? false
+    let ws_label = if ws_exists { "present" } else { "missing" }
+    lines_out.push(concat("workspace file: ", ws_label))
+    lines_out.push("notes: ${loaded.notes.len()} tasks: ${task_count(loaded.notes)} done: ${done_count(loaded.notes)}")
+    lines_out.push("pair code: ${loaded.pair_code} strong=${is_strong_pair_code(loaded.pair_code)}")
+    lines_out.push("open files: ${loaded.open_files.len()}")
+    let relay_label = if relay_alive { concat("alive pid ", std.text.show(pid)) } else { "stopped" }
+    lines_out.push(concat("relay: ", relay_label))
+    lines_out.push("history entries: ${loaded.history.len()}")
+    lines_out.push("version schema: ${loaded.version} (current $WORKSPACE_VERSION)")
+    if problems.len() > 0 {
+        lines_out.push("problems:")
+        for i in 0..problems.len() {
+            lines_out.push(concat("  - ", problems[i]))
+        }
+    } else {
+        lines_out.push("problems: none")
+    }
+    let body = std.text.with_capacity(512)
+    for i in 0..lines_out.len() {
+        std.text.push(mut body, lines_out[i])
+        std.text.push(mut body, "\n")
+    }
+    let ok = try { std.sys.Stdio.write_out(body)?; true } catch { _ => false }
+    if ok { 0u8 } else { 1u8 }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, RelayApp } {
         let first = cli_first_arg()
@@ -76,6 +134,15 @@ pub fn main() -> u8 {
         } else if first == "--help" || first == "-h" || first == "help" {
             print_usage()
             0u8
+        } else if first == "--version" || first == "-v" || first == "version" {
+            print_version()
+            0u8
+        } else if first == "snapshot" {
+            run_snapshot()
+        } else if first == "pair" {
+            run_pair()
+        } else if first == "doctor" {
+            run_doctor()
         } else {
             run_tui()
         }

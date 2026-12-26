@@ -4,7 +4,15 @@ test "workspace data round trips through JSON" {
     let notes = Vec.new<Note>()
     notes.push(Note { id: 1, text: "ship it", done: false })
     notes.push(Note { id: 2, text: "write docs", done: true })
-    let data = WorkspaceData { notes, active_file: "main.blood", theme_light: true }
+    let data = WorkspaceData {
+        notes,
+        active_file: "main.blood".clone(),
+        theme_light: true,
+        pair_code: "SANG-9001".clone(),
+        open_files: Vec.new(),
+        history: Vec.new(),
+        version: WORKSPACE_VERSION,
+    }
     let encoded = std.json.encode_pretty(data)
     let decoded = std.json.decode<WorkspaceData>(encoded)?
     assert decoded.active_file == "main.blood"
@@ -42,9 +50,21 @@ test "file helpers save and load text" {
 test "relay html escapes note text" {
     let notes = Vec.new<Note>()
     notes.push(Note { id: 7, text: "<script>alert(1)</script>", done: false })
-    let data = WorkspaceData { notes, active_file: "a&b.blood", theme_light: false }
-    let html = relay_html(data, "<active>", "PAIR-42")
+    let data = WorkspaceData {
+        notes,
+        active_file: "a&b.blood".clone(),
+        theme_light: false,
+        pair_code: "SANG-4242".clone(),
+        open_files: Vec.new(),
+        history: Vec.new(),
+        version: WORKSPACE_VERSION,
+    }
+    let files = Vec.new<str>()
+    files.push("a&b.blood".clone())
+    let html = relay_html(data, "a&b.blood", "<active>", files, "SANG-4242")
     assert !html.contains("<script>")
     assert html.contains("&lt;script&gt;")
-    assert html.contains("PAIR-42")
+    assert html.contains("&lt;active&gt;")
+    assert html.contains("SANG-4242")
+    assert html.contains("http-equiv=\"refresh\"")
 }

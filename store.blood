@@ -2,30 +2,239 @@ namespace sanguine
 
 pub const WORKSPACE_DIR: str = ".sanguine"
 pub const WORKSPACE_FILE: str = ".sanguine/workspace.json"
+pub const WORKSPACE_BACKUP: str = ".sanguine/workspace.json.bak"
+pub const WORKSPACE_VERSION: u32 = 3u32
+pub const MAX_WORKSPACE_BYTES: u64 = 1_048_576u64
+pub const MAX_HISTORY: u64 = 128u64
 
 pub fn empty_workspace() -> WorkspaceData {
-    WorkspaceData { notes: Vec.new(), active_file: "", theme_light: false }
-}
-
-/// Loads the persisted workspace, falling back to an empty board when no valid file exists.
-pub fn load_workspace() -> WorkspaceData needs { std.sys.Fs } {
-    let text = try { std.sys.Fs.read_text(WORKSPACE_FILE)? } catch { _ => "" }
-    if text.len() == 0 { return empty_workspace() }
-    let loaded: Option<WorkspaceData> = try { .Some(std.json.decode<WorkspaceData>(text)?) } catch { _ => .None }
-    match loaded {
-        .Some(data) => data,
-        .None => empty_workspace(),
+    WorkspaceData {
+        notes: Vec.new(),
+        active_file: "",
+        theme_light: false,
+        pair_code: "",
+        open_files: Vec.new(),
+        history: Vec.new(),
+        version: WORKSPACE_VERSION,
     }
 }
 
-/// Persists the workspace board atomically through `std.sys.Fs.write`.
+fn hex_nibble(n: u8) -> u8 {
+    let v = n & 15u8
+    if v < 10u8 { '0' + v } else { 'a' + (v - 10u8) }
+}
+
+fn random_hex(bytes: Vec<u8>) -> str {
+    let out = std.text.with_capacity(bytes.len() * 2u64)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        std.text.push_byte(mut out, hex_nibble(b >> 4u8))
+        std.text.push_byte(mut out, hex_nibble(b))
+    }
+    out
+}
+
+/// Generates a fresh 48-bit pair token in grouped `SANG-XXXX-XXXX-XXXX` form. The OS entropy
+/// source makes the token unguessable; the old deterministic derivation is only a fallback for
+/// hosts without entropy.
+pub fn new_pair_code() -> str needs { std.sys.Random } {
+    let got: Option<Vec<u8>> = try { Option.Some(std.sys.Random.bytes(6u64)?) } catch { _ => Option.None }
+    match got {
+        .Some(bytes) => {
+            if bytes.len() == 6u64 {
+                let raw = random_hex(bytes).upper()
+                let out = std.text.with_capacity(20)
+                std.text.push(mut out, "SANG-")
+                std.text.push(mut out, raw[0..4])
+                std.text.push(mut out, "-")
+                std.text.push(mut out, raw[4..8])
+                std.text.push(mut out, "-")
+                std.text.push(mut out, raw[8..12])
+                return out
+            }
+            derive_pair_code("entropy-short")
+        },
+        .None => derive_pair_code("entropy-unavailable"),
+    }
+}
+
+/// True for the current grouped, 12-hex-digit token format. Legacy 4-digit codes are migrated at
+/// startup so a relay access token is never derived solely from a predictable file name.
+pub fn is_strong_pair_code(raw: str) -> bool {
+    let s = normalize_pair_code(raw)
+    if !s.starts_with("SANG-") { return false }
+    let body = s[5..]
+    let bs: [u8] = body
+    if bs.len() != 14u64 { return false }
+    let i = 0u64
+    while i < bs.len() {
+        let b = bs[i]
+        if i == 4u64 || i == 9u64 {
+            if b != '-' { return false }
+        } else if !((b >= '0' && b <= '9') || (b >= 'A' && b <= 'F')) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn strip_pair_separators(raw: str) -> str {
+    let out = std.text.with_capacity(raw.len())
+    let bs: [u8] = raw
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b != ' ' && b != '\t' && b != '-' { std.text.push_byte(mut out, b) }
+    }
+    out
+}
+
+/// Canonical uppercase pair code. Accepts lowercase, surrounding whitespace, and missing
+/// separators for the grouped token. Unknown values are treated as derivation seeds so legacy
+/// callers keep working.
+pub fn normalize_pair_code(raw: str) -> str {
+    let upper = raw.trim().upper()
+    let body = if upper.starts_with("SANG-") { upper[5..].clone() } else { upper.clone() }
+    let compact = strip_pair_separators(body)
+    let bs: [u8] = compact
+    if bs.len() == 12u64 {
+        let all_hex = true
+        for i in 0..bs.len() {
+            let b = bs[i]
+            if !((b >= '0' && b <= '9') || (b >= 'A' && b <= 'F')) {
+                all_hex = false
+                break
+            }
+        }
+        if all_hex {
+            let out = std.text.with_capacity(20)
+            std.text.push(mut out, "SANG-")
+            std.text.push(mut out, compact[0..4])
+            std.text.push(mut out, "-")
+            std.text.push(mut out, compact[4..8])
+            std.text.push(mut out, "-")
+            std.text.push(mut out, compact[8..12])
+            return out
+        }
+    }
+    if bs.len() == 4u64 {
+        let all_digits = true
+        for i in 0..bs.len() {
+            if bs[i] < '0' || bs[i] > '9' { all_digits = false }
+        }
+        if all_digits {
+            let out = std.text.with_capacity(10)
+            std.text.push(mut out, "SANG-")
+            std.text.push(mut out, compact)
+            return out
+        }
+    }
+    if upper.starts_with("SANG-") {
+        return upper
+    }
+    derive_pair_code(upper)
+}
+
+fn read_candidate(path: str) -> str needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read_regular_bounded(path, MAX_WORKSPACE_BYTES + 1u64)? } catch { _ => return "".clone() }
+    if bytes.len() > MAX_WORKSPACE_BYTES { return "".clone() }
+    try { bytes.into_str()? } catch { _ => "".clone() }
+}
+
+/// Decodes one workspace candidate, returning `None` for absent, empty, or malformed JSON.
+fn decode_workspace(text: str) -> Option<WorkspaceData> {
+    if text.trim().len() == 0 { return Option.None }
+    let loaded: Option<WorkspaceData> = try {
+        Option.Some(std.json.decode<WorkspaceData>(text)?)
+    } catch {
+        _ => Option.None
+    }
+    loaded
+}
+
+/// Loads the persisted workspace. If the primary file is missing or corrupt, the last known-good
+/// backup is used; either failure falls back to an empty board rather than aborting startup.
+pub fn load_workspace() -> WorkspaceData needs { std.sys.Fs } {
+    let primary = read_candidate(WORKSPACE_FILE)
+    if decode_workspace(primary) is .Some(data) {
+        return data
+    }
+    let backup = read_candidate(WORKSPACE_BACKUP)
+    if decode_workspace(backup) is .Some(data) {
+        return data
+    }
+    empty_workspace()
+}
+
+/// Persists the workspace with atomic replace plus a mirrored recovery copy. The backup is
+/// written before the primary so the primary always holds the newest complete document. Both
+/// writes go through exclusive sibling temp files, so a crash cannot leave a torn JSON file.
 pub fn save_workspace(data: WorkspaceData) -> bool needs { std.sys.Fs } {
     let body = std.json.encode_pretty(data)
     try {
         std.sys.Fs.make_dir_all(WORKSPACE_DIR)?
-        std.sys.write_text(WORKSPACE_FILE, body)?
+        std.sys.Fs.write_atomic(WORKSPACE_BACKUP, body)?
+        std.sys.Fs.write_atomic(WORKSPACE_FILE, body)?
         true
     } catch {
         _ => false
     }
+}
+
+/// Ensures a workspace has a stable, high-entropy pair token and current schema version. Returns
+/// the normalized value and persists it when migrated or repaired.
+pub fn normalize_workspace(data: WorkspaceData) -> WorkspaceData {
+    let out = WorkspaceData {
+        notes: data.notes.clone(),
+        active_file: data.active_file.clone(),
+        theme_light: data.theme_light,
+        pair_code: data.pair_code.clone(),
+        open_files: data.open_files.clone(),
+        history: data.history.clone(),
+        version: WORKSPACE_VERSION,
+    }
+    if out.active_file.len() > 0 && out.open_files.len() == 0 {
+        out.open_files.push(out.active_file.clone())
+    }
+    if out.active_file.len() == 0 && out.open_files.len() > 0 {
+        out.active_file = out.open_files[0].clone()
+    }
+    if out.open_files.len() > 32u64 {
+        let trimmed = Vec.with_capacity<str>(32)
+        for i in 0..32u64 { trimmed.push(out.open_files[i].clone()) }
+        out.open_files = trimmed
+    }
+    if out.history.len() > MAX_HISTORY {
+        let start = out.history.len() - MAX_HISTORY
+        let trimmed = Vec.with_capacity<str>(MAX_HISTORY)
+        for i in start..out.history.len() {
+            trimmed.push(out.history[i].clone())
+        }
+        out.history = trimmed
+    }
+    out
+}
+
+/// Full startup/relay identity repair: loads the workspace from disk (with backup recovery),
+/// upgrades weak or legacy pair codes with OS entropy, normalizes collections, and saves only
+/// when something changed.
+pub fn ensure_workspace() -> WorkspaceData needs { std.sys.Fs, std.sys.Random } {
+    let loaded = load_workspace()
+    let data = normalize_workspace(loaded)
+    let changed = data.version != loaded.version || data.pair_code != loaded.pair_code
+        || data.open_files.len() != loaded.open_files.len() || data.history.len() != loaded.history.len()
+        || data.active_file != loaded.active_file
+    let canonical = normalize_pair_code(data.pair_code)
+    if canonical != data.pair_code {
+        data.pair_code = canonical
+        changed = true
+    }
+    if !is_strong_pair_code(data.pair_code) {
+        data.pair_code = new_pair_code()
+        changed = true
+    }
+    if changed {
+        let _ = save_workspace(data)
+    }
+    data
 }

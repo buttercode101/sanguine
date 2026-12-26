@@ -1,7 +1,7 @@
 namespace sanguine
 
-/// Messages only exist so buttons could be added later; keyboard input is handled directly in
-/// `on_event` to keep the command bar and editor focus model completely predictable.
+/// Messages only exist so buttons can be added later; keyboard input is handled directly in
+/// `on_event` to keep the command bar, palette, and editor focus model predictable.
 @derive(Copy)
 pub enum Msg {
     Noop,
@@ -13,18 +13,36 @@ pub enum Focus {
     Editor,
 }
 
+@derive(Eq, Show)
+pub struct Snapshot {
+    pub text: str
+    pub cursor: u64
+}
+
+@derive(Eq, Show)
+pub struct Buffer {
+    pub path: str
+    pub text: str
+    pub saved_text: str
+    pub cursor: u64
+    pub scroll: u64,
+    pub dirty: bool
+    pub undo: Vec<Snapshot>
+    pub redo: Vec<Snapshot>
+}
+
 pub struct AppState {
     pub cwd: str,
     pub files: Vec<FileEntry>,
+    pub all_files: Vec<str>,
     pub mode: Mode,
     pub focus: Focus,
-    pub active_file: str,
-    pub editor_text: str,
-    pub editor_cursor: u64,
-    pub editor_dirty: bool,
-    pub editor_scroll: u64,
+    pub buffers: Vec<Buffer>,
+    pub active: u64,
     pub input: tui.TextInputState,
     pub history: Vec<str>,
+    pub history_pos: Option<u64>,
+    pub history_draft: str,
     pub terminal_log: Vec<CommandRecord>,
     pub terminal_scroll: u64,
     pub data: WorkspaceData,
@@ -35,46 +53,133 @@ pub struct AppState {
     pub status: str,
     pub status_ok: bool,
     pub show_help: bool,
+    pub palette_open: bool,
+    pub palette_query: tui.TextInputState,
+    pub palette_labels: Vec<str>,
+    pub palette_queries: Vec<str>,
+    pub palette_kinds: Vec<u8>,
+    pub palette_results: Vec<u64>,
+    pub palette_selected: u64,
+    pub last_search: str,
 }
 
-/// Builds the initial application state from disk: cwd, sidebar files, persisted notes, active
-/// file, and whether a relay child from an earlier session is still alive.
-pub fn new_state() -> AppState needs { std.sys.Fs, std.sys.Process } {
+fn make_buffer(path: str, text: str) -> Buffer {
+    let saved = text.clone()
+    Buffer {
+        path: path.clone(),
+        text: text.clone(),
+        saved_text: saved,
+        cursor: 0u64,
+        scroll: 0u64,
+        dirty: false,
+        undo: Vec.new(),
+        redo: Vec.new(),
+    }
+}
+
+pub fn active_path(s: AppState) -> str {
+    if s.buffers.len() == 0 || s.active >= s.buffers.len() { "" } else { s.buffers[s.active].path.clone() }
+}
+
+pub fn active_text(s: AppState) -> str {
+    if s.buffers.len() == 0 || s.active >= s.buffers.len() { "" } else { s.buffers[s.active].text.clone() }
+}
+
+fn active_cursor(s: AppState) -> u64 {
+    if s.buffers.len() == 0 || s.active >= s.buffers.len() { 0u64 } else { s.buffers[s.active].cursor }
+}
+
+fn buffer_exists(s: AppState, path: str) -> Option<u64> {
+    for i in 0..s.buffers.len() {
+        if s.buffers[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+fn sync_data(s: AppState) -> WorkspaceData {
+    let open_files = Vec.with_capacity<str>(s.buffers.len())
+    for i in 0..s.buffers.len() {
+        open_files.push(s.buffers[i].path.clone())
+    }
+    let active = if s.buffers.len() > 0 && s.active < s.buffers.len() {
+        s.buffers[s.active].path.clone()
+    } else {
+        "".clone()
+    }
+    WorkspaceData {
+        notes: s.data.notes.clone(),
+        active_file: active,
+        theme_light: s.data.theme_light,
+        pair_code: s.pair_code.clone(),
+        open_files,
+        history: s.history.clone(),
+        version: WORKSPACE_VERSION,
+    }
+}
+
+fn persist(s: AppState) -> bool needs { std.sys.Fs } {
+    save_workspace(sync_data(s))
+}
+
+/// Builds the initial application state from disk: cwd, sidebar files, persisted notes, open
+/// buffers/session, command history, and whether a relay child is still alive.
+pub fn new_state() -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
     let pwd = run_shell("pwd", ".")
     let cwd = if pwd.ok && pwd.output.trim().len() > 0 { pwd.output.trim().clone() } else { ".".clone() }
-    let data = load_workspace()
-    let pair = workspace_pair_code(data)
-    let active = data.active_file.clone()
-    let editor_text = "".clone()
-    let active_file = "".clone()
-    if active.len() > 0 {
-        let loaded = load_file(active)
+    let data = ensure_workspace()
+    let buffers = Vec.with_capacity<Buffer>(8)
+    let active = 0u64
+    let open_count = if data.open_files.len() > 12u64 { 12u64 } else { data.open_files.len() }
+    for i in 0..open_count {
+        let path = data.open_files[i].clone()
+        if path.len() == 0 { continue }
+        let loaded = load_file(path)
         if loaded.ok {
-            editor_text = loaded.text
-            active_file = active.clone()
+            let idx = buffers.len()
+            if path == data.active_file { active = idx }
+            buffers.push(make_buffer(path, loaded.text))
         }
     }
+    if data.active_file.len() > 0 {
+        let found = buffer_exists_from(buffers, data.active_file)
+        if found is .Some(existing) {
+            active = existing
+        } else {
+            let loaded = load_file(data.active_file)
+            if loaded.ok {
+                active = buffers.len()
+                buffers.push(make_buffer(data.active_file.clone(), loaded.text))
+            }
+        }
+    }
+    if active >= buffers.len() && buffers.len() > 0 { active = buffers.len() - 1u64 }
+    let pair = workspace_pair_code(data)
+    clear_stale_relay_pid()
     let pid = read_relay_pid() ?? 0u64
     let alive = process_alive(pid)
-    let mode: Mode = if active_file.len() > 0 { .Editor } else { .Terminal }
+    let mode: Mode = if buffers.len() > 0 { .Editor } else { .Terminal }
     let focus: Focus = if mode is .Editor { .Editor } else { .Command }
-    let status = if active_file.len() > 0 {
-        "Restored your workspace. Tab switches to the command bar.".clone()
+    let status = if buffers.len() > 0 {
+        "Restored your session. Tab focuses the command bar · Ctrl+P palette · F1 help.".clone()
     } else {
         "Welcome to Sanguine. Type /help, open a file, or ask in plain language.".clone()
+    }
+    let history_out = Vec.with_capacity<str>(data.history.len())
+    for i in 0..data.history.len() {
+        history_out.push(data.history[i].clone())
     }
     AppState {
         cwd,
         files: list_dir("."),
+        all_files: walk_files(),
         mode,
         focus,
-        active_file,
-        editor_text,
-        editor_cursor: 0u64,
-        editor_dirty: false,
-        editor_scroll: 0u64,
+        buffers,
+        active,
         input: tui.TextInputState.single_line(),
-        history: Vec.new(),
+        history: history_out,
+        history_pos: Option<u64>.None,
+        history_draft: "".clone(),
         terminal_log: Vec.new(),
         terminal_scroll: 0u64,
         data,
@@ -85,16 +190,22 @@ pub fn new_state() -> AppState needs { std.sys.Fs, std.sys.Process } {
         status,
         status_ok: true,
         show_help: false,
+        palette_open: false,
+        palette_query: tui.TextInputState.single_line(),
+        palette_labels: Vec.new(),
+        palette_queries: Vec.new(),
+        palette_kinds: Vec.new(),
+        palette_results: Vec.new(),
+        palette_selected: 0u64,
+        last_search: "".clone(),
     }
 }
 
-fn persist(s: AppState) -> bool needs { std.sys.Fs } {
-    let data = WorkspaceData {
-        notes: s.data.notes.clone(),
-        active_file: s.active_file.clone(),
-        theme_light: s.data.theme_light,
+fn buffer_exists_from(buffers: Vec<Buffer>, path: str) -> Option<u64> {
+    for i in 0..buffers.len() {
+        if buffers[i].path == path { return .Some(i) }
     }
-    save_workspace(data)
+    .None
 }
 
 fn set_mode(mut s: AppState, mode: Mode) {
@@ -107,10 +218,23 @@ fn set_status(mut s: AppState, message: str, ok: bool) {
     s.status_ok = ok
 }
 
+fn refresh_files(mut s: AppState) needs { std.sys.Fs } {
+    s.files = list_dir(".")
+    s.all_files = walk_files()
+}
+
 fn open_path(mut s: AppState, raw: str) needs { std.sys.Fs } {
     let path = raw.trim().clone()
     if path.len() == 0 {
         set_status(mut s, "Usage: /open <path>", false)
+        return
+    }
+    let existing = buffer_exists(s, path)
+    if existing is .Some(idx) {
+        s.active = idx
+        set_mode(mut s, .Editor)
+        set_status(mut s, "Switched to $path", true)
+        let _ = persist(s)
         return
     }
     let loaded = load_file(path)
@@ -119,13 +243,11 @@ fn open_path(mut s: AppState, raw: str) needs { std.sys.Fs } {
         set_status(mut s, message, false)
         return
     }
-    s.active_file = path.clone()
-    s.editor_text = loaded.text
-    s.editor_cursor = 0u64
-    s.editor_dirty = false
-    s.editor_scroll = 0u64
+    let idx = s.buffers.len()
+    s.buffers.push(make_buffer(path.clone(), loaded.text))
+    s.active = idx
     set_mode(mut s, .Editor)
-    set_status(mut s, loaded.message, true)
+    set_status(mut s, "Opened $path", true)
     let _ = persist(s)
 }
 
@@ -136,30 +258,183 @@ fn new_path(mut s: AppState, raw: str) needs { std.sys.Fs } {
         return
     }
     let exists = std.sys.Fs.exists(path) ?? false
-    if !exists {
-        let saved = save_file(path, "")
-        if !saved.ok {
-            set_status(mut s, saved.message, false)
-            return
-        }
+    if exists {
+        open_path(mut s, path)
+        return
     }
+    let saved = save_file(path, "")
+    if !saved.ok {
+        set_status(mut s, saved.message, false)
+        return
+    }
+    refresh_files(mut s)
     open_path(mut s, path)
     if s.status_ok { set_status(mut s, "Ready to edit $path", true) }
 }
 
 fn save_active(mut s: AppState) needs { std.sys.Fs } {
-    if s.active_file.len() == 0 {
+    if s.buffers.len() == 0 || s.active >= s.buffers.len() {
         set_status(mut s, "No file open. Use /open <path> or /new <path>.", false)
         return
     }
-    let saved = save_file(s.active_file, s.editor_text)
+    let idx = s.active
+    let path = s.buffers[idx].path.clone()
+    let text = s.buffers[idx].text.clone()
+    let saved = save_file(path, text)
     if saved.ok {
-        s.editor_dirty = false
+        s.buffers[idx].saved_text = s.buffers[idx].text.clone()
+        s.buffers[idx].dirty = false
         set_status(mut s, saved.message, true)
         let _ = persist(s)
     } else {
         set_status(mut s, saved.message, false)
     }
+}
+
+fn close_active(mut s: AppState, force: bool) needs { std.sys.Fs } {
+    if s.buffers.len() == 0 || s.active >= s.buffers.len() {
+        set_status(mut s, "No open buffer to close.", false)
+        return
+    }
+    let idx = s.active
+    let path = s.buffers[idx].path.clone()
+    if s.buffers[idx].dirty && !force {
+        set_status(mut s, "Unsaved changes in $path. Save first or use /close! to discard.", false)
+        return
+    }
+    let next = Vec.with_capacity<Buffer>(s.buffers.len() - 1u64)
+    for i in 0..s.buffers.len() {
+        if i == idx { continue }
+        let b = s.buffers[i]
+        next.push(Buffer {
+            path: b.path.clone(),
+            text: b.text.clone(),
+            saved_text: b.saved_text.clone(),
+            cursor: b.cursor,
+            scroll: b.scroll,
+            dirty: b.dirty,
+            undo: b.undo.clone(),
+            redo: b.redo.clone(),
+        })
+    }
+    s.buffers = next
+    if s.buffers.len() == 0 {
+        s.active = 0u64
+        set_mode(mut s, .Terminal)
+    } else {
+        if s.active >= s.buffers.len() {
+            s.active = s.buffers.len() - 1u64
+        }
+        set_mode(mut s, .Editor)
+    }
+    set_status(mut s, "Closed $path", true)
+    let _ = persist(s)
+}
+
+fn switch_to_buffer(mut s: AppState, idx: u64) needs { std.sys.Fs } {
+    if idx >= s.buffers.len() { return }
+    s.active = idx
+    s.mode = .Editor
+    let path = s.buffers[idx].path.clone()
+    set_status(mut s, "Buffer: $path", true)
+    let _ = persist(s)
+}
+
+fn cycle_buffer(mut s: AppState, delta: i64) needs { std.sys.Fs } {
+    let n = s.buffers.len()
+    if n <= 1u64 { return }
+    let next = if delta < 0i64 {
+        if s.active == 0u64 { n - 1u64 } else { s.active - 1u64 }
+    } else {
+        if s.active + 1u64 >= n { 0u64 } else { s.active + 1u64 }
+    }
+    switch_to_buffer(mut s, next)
+}
+
+fn record_undo(mut s: AppState) {
+    let idx = s.active
+    if idx >= s.buffers.len() { return }
+    let old_text = s.buffers[idx].text.clone()
+    let old_cursor = s.buffers[idx].cursor
+    let undo_len = s.buffers[idx].undo.len()
+    if undo_len >= 64u64 {
+        let next = Vec.with_capacity<Snapshot>(64)
+        for i in 1..undo_len {
+            let snap_text = s.buffers[idx].undo[i].text.clone()
+            let snap_cursor = s.buffers[idx].undo[i].cursor
+            next.push(Snapshot { text: snap_text, cursor: snap_cursor })
+        }
+        s.buffers[idx].undo = next
+    }
+    s.buffers[idx].undo.push(Snapshot { text: old_text, cursor: old_cursor })
+    s.buffers[idx].redo = Vec.new()
+}
+
+fn mutate_text(mut s: AppState, new_text: str, new_cursor: u64) {
+    let idx = s.active
+    if idx >= s.buffers.len() { return }
+    if new_text == s.buffers[idx].text {
+        s.buffers[idx].cursor = new_cursor
+        keep_cursor_visible(mut s)
+        return
+    }
+    record_undo(mut s)
+    s.buffers[idx].text = new_text.clone()
+    s.buffers[idx].cursor = new_cursor
+    s.buffers[idx].dirty = s.buffers[idx].text != s.buffers[idx].saved_text
+    keep_cursor_visible(mut s)
+}
+
+fn undo_active(mut s: AppState) {
+    let idx = s.active
+    if idx >= s.buffers.len() { return }
+    let n = s.buffers[idx].undo.len()
+    if n == 0 {
+        set_status(mut s, "Nothing to undo.", true)
+        return
+    }
+    let old_text = s.buffers[idx].text.clone()
+    let old_cursor = s.buffers[idx].cursor
+    let target_text = s.buffers[idx].undo[n - 1u64].text.clone()
+    let target_cursor = s.buffers[idx].undo[n - 1u64].cursor
+    s.buffers[idx].undo.truncate(n - 1u64)
+    s.buffers[idx].redo.push(Snapshot { text: old_text, cursor: old_cursor })
+    s.buffers[idx].text = target_text
+    s.buffers[idx].cursor = target_cursor
+    s.buffers[idx].dirty = s.buffers[idx].text != s.buffers[idx].saved_text
+    keep_cursor_visible(mut s)
+    set_status(mut s, "Undo", true)
+}
+
+fn redo_active(mut s: AppState) {
+    let idx = s.active
+    if idx >= s.buffers.len() { return }
+    let n = s.buffers[idx].redo.len()
+    if n == 0 {
+        set_status(mut s, "Nothing to redo.", true)
+        return
+    }
+    let old_text = s.buffers[idx].text.clone()
+    let old_cursor = s.buffers[idx].cursor
+    let target_text = s.buffers[idx].redo[n - 1u64].text.clone()
+    let target_cursor = s.buffers[idx].redo[n - 1u64].cursor
+    s.buffers[idx].redo.truncate(n - 1u64)
+    s.buffers[idx].undo.push(Snapshot { text: old_text, cursor: old_cursor })
+    s.buffers[idx].text = target_text
+    s.buffers[idx].cursor = target_cursor
+    s.buffers[idx].dirty = s.buffers[idx].text != s.buffers[idx].saved_text
+    keep_cursor_visible(mut s)
+    set_status(mut s, "Redo", true)
+}
+
+fn push_record(mut s: AppState, move record: CommandRecord) {
+    if s.terminal_log.len() >= 96u64 {
+        match s.terminal_log.try_remove(0u64) {
+            Some(_) => {}
+            None => {}
+        }
+    }
+    s.terminal_log.push(record)
 }
 
 fn execute_shell(mut s: AppState, raw: str) needs { std.sys.Fs, std.sys.Process } {
@@ -177,9 +452,9 @@ fn execute_shell(mut s: AppState, raw: str) needs { std.sys.Fs, std.sys.Process 
         output: result.output,
         ok,
     }
-    s.terminal_log.push(record)
+    push_record(mut s, move record)
     s.terminal_scroll = 0u64
-    s.files = list_dir(".")
+    refresh_files(mut s)
     set_mode(mut s, .Terminal)
     if ok {
         set_status(mut s, "Completed in ${ms} ms", true)
@@ -194,7 +469,7 @@ fn toggle_relay(mut s: AppState) needs { std.sys.Fs, std.sys.Process } {
         s.relay_running = false
         s.relay_pid = 0u64
         set_mode(mut s, .Relay)
-        set_status(mut s, "Relay stopped.", true)
+        set_status(mut s, "Relay stopped and PID file cleared.", true)
         return
     }
     let _ = persist(s)
@@ -228,7 +503,7 @@ fn complete_task(mut s: AppState, raw: str) needs { std.sys.Fs } {
     let arg = raw.trim()
     if arg.len() == 0 {
         set_mode(mut s, .Notes)
-        set_status(mut s, "Use /todo <text> to add a task, or click a task in the list.", true)
+        set_status(mut s, "Use /todo <text> to add a task, or /done <id> to toggle one.", true)
         return
     }
     match parse_task_id(arg) {
@@ -246,10 +521,247 @@ fn complete_task(mut s: AppState, raw: str) needs { std.sys.Fs } {
     }
 }
 
+fn clear_terminal(mut s: AppState) {
+    s.terminal_log = Vec.new()
+    s.terminal_scroll = 0u64
+    s.mode = .Terminal
+    s.focus = .Command
+    set_status(mut s, "Terminal log cleared.", true)
+}
+
+fn search_next(mut s: AppState, needle: str, advance: bool) -> bool {
+    let idx = s.active
+    if idx >= s.buffers.len() {
+        set_status(mut s, "Open a file before searching.", false)
+        return false
+    }
+    let text = s.buffers[idx].text.clone()
+    let cursor = s.buffers[idx].cursor
+    let start = if advance { cursor + 1u64 } else { cursor }
+    let first: Option<u64> = if start <= text.len() { find_from(text, needle, start) } else { Option.None }
+    let hit: Option<u64> = match first {
+        .Some(pos) => Option.Some(pos),
+        .None => find_from(text, needle, 0u64),
+    }
+    match hit {
+        .Some(pos) => {
+            s.buffers[idx].cursor = pos
+            keep_cursor_visible(mut s)
+            s.mode = .Editor
+            s.focus = .Command
+            let line = cursor_line(text, pos) + 1u64
+            let col = cursor_col(text, pos) + 1u64
+            set_status(mut s, "Found at Ln $line, Col $col", true)
+            true
+        },
+        .None => {
+            set_status(mut s, "Not found: $needle", false)
+            false
+        },
+    }
+}
+
+fn do_find(mut s: AppState, raw: str, advance: bool) {
+    let needle = raw.trim().clone()
+    if needle.len() == 0 {
+        set_status(mut s, "Usage: /find <text>", false)
+        return
+    }
+    s.last_search = needle.clone()
+    let _ = search_next(mut s, needle, advance);
+}
+
+fn do_goto(mut s: AppState, raw: str) {
+    let idx = s.active
+    if idx >= s.buffers.len() {
+        set_status(mut s, "Open a file before jumping to a line.", false)
+        return
+    }
+    let arg = raw.trim()
+    if arg.len() == 0 {
+        set_status(mut s, "Usage: /goto <line>", false)
+        return
+    }
+    match parse_task_id(arg) {
+        .Some(requested) => {
+            if requested == 0u64 {
+                set_status(mut s, "Line numbers start at 1.", false)
+                return
+            }
+            let text = s.buffers[idx].text.clone()
+            let total = line_count(text)
+            let line = if requested > total { total } else { requested }
+            s.buffers[idx].cursor = goto_line(text, line)
+            keep_cursor_visible(mut s)
+            s.mode = .Editor
+            s.focus = .Command
+            set_status(mut s, "Jumped to line $line of $total", true)
+        },
+        .None => set_status(mut s, "Line must be a number, like /goto 42.", false),
+    }
+}
+
+fn remember_history(mut s: AppState, text: str) {
+    if text.len() == 0 { return }
+    let same = s.history.len() > 0 && s.history[s.history.len() - 1u64] == text
+    if !same {
+        if s.history.len() >= 128u64 {
+            let next = Vec.with_capacity<str>(128)
+            for i in 1..s.history.len() {
+                next.push(s.history[i].clone())
+            }
+            s.history = next
+        }
+        s.history.push(text.clone())
+    }
+    s.history_pos = Option<u64>.None
+    s.history_draft = "".clone()
+}
+
+fn history_prev(mut s: AppState) -> bool {
+    if s.history.len() == 0 { return false }
+    let pos = match s.history_pos {
+        .Some(p) => p,
+        .None => {
+            s.history_draft = s.input.text()
+            s.history.len() - 1u64
+        },
+    }
+    let clamped = if pos >= s.history.len() { s.history.len() - 1u64 } else { pos }
+    s.history_pos = Option.Some(clamped)
+    s.input.set_text(s.history[clamped].clone())
+    true
+}
+
+fn history_next(mut s: AppState) -> bool {
+    let pos = match s.history_pos {
+        .Some(p) => p,
+        .None => return false,
+    }
+    if pos + 1u64 < s.history.len() {
+        let next = pos + 1u64
+        s.history_pos = Option.Some(next)
+        s.input.set_text(s.history[next].clone())
+    } else {
+        s.history_pos = Option<u64>.None
+        let draft = s.history_draft.clone()
+        s.history_draft = "".clone()
+        s.input.set_text(draft)
+    }
+    true
+}
+
+fn open_palette(mut s: AppState, initial: str) needs { std.sys.Fs } {
+    s.all_files = walk_files()
+    let labels = Vec.with_capacity<str>(s.all_files.len() + 24u64)
+    let queries = Vec.with_capacity<str>(s.all_files.len() + 24u64)
+    let kinds = Vec.with_capacity<u8>(s.all_files.len() + 24u64)
+    for i in 0..s.all_files.len() {
+        labels.push(s.all_files[i].clone())
+        queries.push(s.all_files[i].clone())
+        kinds.push(1u8)
+    }
+    let catalog = command_catalog()
+    for i in 0..catalog.len() {
+        labels.push(catalog[i].label.clone())
+        queries.push(catalog[i].query.clone())
+        kinds.push(0u8)
+    }
+    s.palette_labels = labels
+    s.palette_queries = queries
+    s.palette_kinds = kinds
+    s.palette_query = tui.TextInputState.single_line().with_text(initial.trim().clone())
+    s.palette_open = true
+    s.palette_selected = 0u64
+    s.show_help = false
+    recompute_palette(mut s)
+}
+
+fn recompute_palette(mut s: AppState) {
+    let labels = Vec.with_capacity<str>(s.palette_labels.len())
+    for i in 0..s.palette_labels.len() {
+        labels.push(s.palette_labels[i].clone())
+    }
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let query = s.palette_query.text()
+    let ranked = matcher.rank_lines(query, labels.view_of(), 64u64, .Fuzzy)
+    let results = Vec.with_capacity<u64>(ranked.len())
+    for i in 0..ranked.len() {
+        results.push(ranked[i].index)
+    }
+    s.palette_results = results
+    if s.palette_results.len() == 0 {
+        s.palette_selected = 0u64
+    } else if s.palette_selected >= s.palette_results.len() {
+        s.palette_selected = s.palette_results.len() - 1u64
+    }
+}
+
+fn close_palette(mut s: AppState) {
+    s.palette_open = false
+    s.palette_selected = 0u64
+}
+
+fn apply_palette_selection(mut s: AppState) needs { std.sys.Fs, std.sys.Process } {
+    if s.palette_results.len() == 0 || s.palette_selected >= s.palette_results.len() {
+        close_palette(mut s)
+        return
+    }
+    let idx = s.palette_results[s.palette_selected]
+    let kind = s.palette_kinds[idx]
+    let query = s.palette_queries[idx].clone()
+    close_palette(mut s)
+    if kind == 1u8 {
+        open_path(mut s, query)
+        return
+    }
+    if query.ends_with(" ") {
+        s.focus = .Command
+        s.input.set_text(query)
+        set_status(mut s, "Command preloaded — add arguments and press Enter.", true)
+    } else {
+        s.focus = .Command
+        handle_command(mut s, query)
+    }
+}
+
+fn handle_palette_key(mut s: AppState, code: u32, mods: u8, kind: u8) -> tui.Action needs { std.sys.Fs, std.sys.Process } {
+    if code == terminal.KEY_ESCAPE {
+        close_palette(mut s)
+        return .Redraw
+    }
+    if code == terminal.KEY_UP {
+        if s.palette_selected > 0u64 { s.palette_selected -= 1u64 }
+        return .Redraw
+    }
+    if code == terminal.KEY_DOWN {
+        if s.palette_selected + 1u64 < s.palette_results.len() { s.palette_selected += 1u64 }
+        return .Redraw
+    }
+    if code == terminal.KEY_ENTER || code == 10u32 {
+        apply_palette_selection(mut s)
+        return .Redraw
+    }
+    let key = tui.KeyEvent { code, mods, kind }
+    match s.palette_query.handle_key(key) {
+        .Submit => {
+            apply_palette_selection(mut s)
+            .Redraw
+        },
+        .Changed => {
+            s.palette_selected = 0u64
+            recompute_palette(mut s)
+            .Redraw
+        },
+        .Cancel => .Redraw,
+        .None => .None,
+    }
+}
+
 /// Executes one command-bar entry: slash command, natural-language phrase, or shell command.
 pub fn handle_command(mut s: AppState, raw: str) needs { std.sys.Fs, std.sys.Process } {
     let text = raw.trim().clone()
-    if text.len() > 0 { s.history.push(text.clone()) }
+    if text.len() > 0 { remember_history(mut s, text.clone()) }
     let intent = plan(text)
     match intent.kind {
         .Help => {
@@ -260,6 +772,11 @@ pub fn handle_command(mut s: AppState, raw: str) needs { std.sys.Fs, std.sys.Pro
         .Open => open_path(mut s, intent.arg),
         .NewFile => new_path(mut s, intent.arg),
         .Save => save_active(mut s),
+        .Close => close_active(mut s, intent.arg == "force"),
+        .Palette => open_palette(mut s, intent.arg),
+        .Find => do_find(mut s, intent.arg, false),
+        .Goto => do_goto(mut s, intent.arg),
+        .Clear => clear_terminal(mut s),
         .Note => add_note(mut s, intent.arg, false),
         .Task => add_note(mut s, intent.arg, true),
         .Done => complete_task(mut s, intent.arg),
@@ -273,19 +790,18 @@ pub fn handle_command(mut s: AppState, raw: str) needs { std.sys.Fs, std.sys.Pro
         .Share => toggle_relay(mut s),
         .Pair => {
             let given = intent.arg.trim().upper()
-            if given.len() == 0 || given == s.pair_code {
+            if given.len() == 0 {
                 set_mode(mut s, .Relay)
                 set_status(mut s, "Relay pair code is ${s.pair_code}.", true)
-            } else if given == s.pair_code.upper() {
+            } else if given == s.pair_code {
                 set_mode(mut s, .Relay)
-                set_status(mut s, "Paired with ${s.pair_code}.", true)
+                set_status(mut s, "Pair code verified: ${s.pair_code}", true)
             } else {
                 set_status(mut s, "Pair code mismatch. This workspace expects ${s.pair_code}.", false)
             }
         },
         .Theme => {
             s.data.theme_light = !s.data.theme_light
-            let _ = persist(s)
             if s.data.theme_light {
                 set_status(mut s, "Theme: light", true)
             } else {
@@ -294,7 +810,7 @@ pub fn handle_command(mut s: AppState, raw: str) needs { std.sys.Fs, std.sys.Pro
         },
         .Chat => {
             let answer_text = answer(intent.arg)
-            s.terminal_log.push(CommandRecord {
+            push_record(mut s, CommandRecord {
                 command: concat("? ", intent.arg),
                 output: answer_text.clone(),
                 ok: true,
@@ -304,11 +820,16 @@ pub fn handle_command(mut s: AppState, raw: str) needs { std.sys.Fs, std.sys.Pro
             set_status(mut s, answer_text, true)
         },
     }
+    if text.len() > 0 {
+        let _ = persist(s)
+    }
 }
 
 fn submit(mut s: AppState) needs { std.sys.Fs, std.sys.Process } {
     let raw = s.input.text()
     s.input.clear()
+    s.history_pos = Option<u64>.None
+    s.history_draft = "".clone()
     if raw.trim().len() > 0 { handle_command(mut s, raw) }
 }
 
@@ -320,60 +841,121 @@ fn is_printable(code: u32) -> bool {
 }
 
 fn keep_cursor_visible(mut s: AppState) {
-    let line = cursor_line(s.editor_text, s.editor_cursor)
-    if line < s.editor_scroll { s.editor_scroll = line }
-    if line >= s.editor_scroll + 15u64 { s.editor_scroll = line - 14u64 }
+    let idx = s.active
+    if idx >= s.buffers.len() { return }
+    let line = cursor_line(s.buffers[idx].text, s.buffers[idx].cursor)
+    if line < s.buffers[idx].scroll { s.buffers[idx].scroll = line }
+    if line >= s.buffers[idx].scroll + 15u64 { s.buffers[idx].scroll = line - 14u64 }
 }
 
 fn handle_editor_key(mut s: AppState, code: u32, mods: u8) -> tui.Action {
+    if s.buffers.len() == 0 || s.active >= s.buffers.len() { return .None }
+    let idx = s.active
     let ctrl = (mods & terminal.MOD_CTRL) != 0
     let alt = (mods & terminal.MOD_ALT) != 0
-    let edited = false
-    if code == terminal.KEY_ENTER || code == 10u32 {
-        s.editor_text = insert_text(s.editor_text, s.editor_cursor, "\n")
-        s.editor_cursor += 1u64
-        edited = true
-    } else if code == terminal.KEY_BACKSPACE {
-        let (text, at) = remove_before(s.editor_text, s.editor_cursor)
-        s.editor_text = text
-        s.editor_cursor = at
-        edited = true
-    } else if code == terminal.KEY_DELETE {
-        s.editor_text = remove_at(s.editor_text, s.editor_cursor)
-        edited = true
-    } else if code == terminal.KEY_LEFT {
-        s.editor_cursor = move_left(s.editor_text, s.editor_cursor)
-    } else if code == terminal.KEY_RIGHT {
-        s.editor_cursor = move_right(s.editor_text, s.editor_cursor)
-    } else if code == terminal.KEY_UP {
-        s.editor_cursor = move_up(s.editor_text, s.editor_cursor)
-    } else if code == terminal.KEY_DOWN {
-        s.editor_cursor = move_down(s.editor_text, s.editor_cursor)
-    } else if code == terminal.KEY_HOME || (ctrl && code == 'a') {
-        s.editor_cursor = move_home(s.editor_text, s.editor_cursor)
-    } else if code == terminal.KEY_END || (ctrl && code == 'e') {
-        s.editor_cursor = move_end(s.editor_text, s.editor_cursor)
-    } else if code == terminal.KEY_PAGE_UP {
-        if s.editor_scroll >= 10u64 { s.editor_scroll -= 10u64 } else { s.editor_scroll = 0u64 }
-    } else if code == terminal.KEY_PAGE_DOWN {
-        let lines = line_count(s.editor_text)
-        let want = s.editor_scroll + 10u64
-        s.editor_scroll = if want + 5u64 < lines { want } else { if lines > 5u64 { lines - 5u64 } else { 0u64 } }
-    } else if !ctrl && !alt && is_printable(code) {
-        let ch = std.text.from_scalar(code)
-        s.editor_text = insert_text(s.editor_text, s.editor_cursor, ch)
-        s.editor_cursor += ch.len()
-        edited = true
-    } else {
-        return .None
+    let text = s.buffers[idx].text.clone()
+    let at = s.buffers[idx].cursor
+    if ctrl && code == 'z' {
+        undo_active(mut s)
+        return .Redraw
     }
-    if edited { s.editor_dirty = true }
-    keep_cursor_visible(mut s)
-    .Redraw
+    if ctrl && code == 'y' {
+        redo_active(mut s)
+        return .Redraw
+    }
+    if ctrl && (code == 'w' || code == terminal.KEY_BACKSPACE) {
+        let (next_text, next_at) = remove_word_before(text, at)
+        mutate_text(mut s, next_text, next_at)
+        return .Redraw
+    }
+    if ctrl && code == terminal.KEY_LEFT {
+        s.buffers[idx].cursor = move_word_left(text, at)
+        keep_cursor_visible(mut s)
+        return .Redraw
+    }
+    if ctrl && code == terminal.KEY_RIGHT {
+        s.buffers[idx].cursor = move_word_right(text, at)
+        keep_cursor_visible(mut s)
+        return .Redraw
+    }
+    if ctrl && code == terminal.KEY_DELETE {
+        let next_text = remove_word_at(text, at)
+        mutate_text(mut s, next_text, at)
+        return .Redraw
+    }
+    if code == terminal.KEY_ENTER || code == 10u32 {
+        let indent = indent_at(text, at)
+        let addition = concat("\n", indent)
+        let add_len = addition.len()
+        let next = insert_text(text, at, addition)
+        mutate_text(mut s, next, at + add_len)
+        return .Redraw
+    }
+    if code == terminal.KEY_BACKSPACE {
+        let (next_text, next_at) = remove_before(text, at)
+        mutate_text(mut s, next_text, next_at)
+        return .Redraw
+    }
+    if code == terminal.KEY_DELETE {
+        let next = remove_at(text, at)
+        mutate_text(mut s, next, at)
+        return .Redraw
+    }
+    if code == terminal.KEY_LEFT {
+        s.buffers[idx].cursor = move_left(text, at)
+        keep_cursor_visible(mut s)
+        return .Redraw
+    }
+    if code == terminal.KEY_RIGHT {
+        s.buffers[idx].cursor = move_right(text, at)
+        keep_cursor_visible(mut s)
+        return .Redraw
+    }
+    if code == terminal.KEY_UP {
+        s.buffers[idx].cursor = move_up(text, at)
+        keep_cursor_visible(mut s)
+        return .Redraw
+    }
+    if code == terminal.KEY_DOWN {
+        s.buffers[idx].cursor = move_down(text, at)
+        keep_cursor_visible(mut s)
+        return .Redraw
+    }
+    if code == terminal.KEY_HOME || (ctrl && code == 'a') {
+        s.buffers[idx].cursor = move_home(text, at)
+        keep_cursor_visible(mut s)
+        return .Redraw
+    }
+    if code == terminal.KEY_END || (ctrl && code == 'e') {
+        s.buffers[idx].cursor = move_end(text, at)
+        keep_cursor_visible(mut s)
+        return .Redraw
+    }
+    if code == terminal.KEY_PAGE_UP {
+        if s.buffers[idx].scroll >= 10u64 { s.buffers[idx].scroll -= 10u64 } else { s.buffers[idx].scroll = 0u64 }
+        return .Redraw
+    }
+    if code == terminal.KEY_PAGE_DOWN {
+        let lines = line_count(text)
+        let want = s.buffers[idx].scroll + 10u64
+        s.buffers[idx].scroll = if want + 5u64 < lines { want } else { if lines > 5u64 { lines - 5u64 } else { 0u64 } }
+        return .Redraw
+    }
+    if !ctrl && !alt && is_printable(code) {
+        let ch = std.text.from_scalar(code)
+        let ch_len = ch.len()
+        let next = insert_text(text, at, ch)
+        mutate_text(mut s, next, at + ch_len)
+        return .Redraw
+    }
+    .None
 }
 
 fn handle_key(mut s: AppState, code: u32, mods: u8, kind: u8) -> tui.Action needs { std.sys.Fs, std.sys.Process } {
     if kind == terminal.KEY_RELEASE { return .None }
+    if s.palette_open {
+        return handle_palette_key(mut s, code, mods, kind)
+    }
     let ev = terminal.Event.Key { code, mods, kind, key: 0u32, us_key: Option.None }
     if s.show_help {
         if code == terminal.KEY_ESCAPE || tui.matches_chord(tui.chord(terminal.KEY_F1, 0), ev) || code == 'q' {
@@ -386,12 +968,45 @@ fn handle_key(mut s: AppState, code: u32, mods: u8, kind: u8) -> tui.Action need
         s.show_help = true
         return .Redraw
     }
+    if tui.matches_chord(tui.chord(terminal.KEY_F1 + 1u32, 0), ev) || tui.matches_chord(tui.chord('p', terminal.MOD_CTRL), ev) {
+        open_palette(mut s, "")
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_F1 + 2u32, 0), ev) {
+        if s.last_search.len() == 0 {
+            set_status(mut s, "No active search. Run /find <text> first.", false)
+        } else {
+            let needle = s.last_search.clone()
+            let _ = search_next(mut s, needle, true);
+        }
+        return .Redraw
+    }
     if tui.matches_chord(tui.chord('1', terminal.MOD_CTRL), ev) { set_mode(mut s, .Editor); return .Redraw }
     if tui.matches_chord(tui.chord('2', terminal.MOD_CTRL), ev) { set_mode(mut s, .Terminal); return .Redraw }
     if tui.matches_chord(tui.chord('3', terminal.MOD_CTRL), ev) { set_mode(mut s, .Notes); return .Redraw }
     if tui.matches_chord(tui.chord('4', terminal.MOD_CTRL), ev) { set_mode(mut s, .Relay); return .Redraw }
     if tui.matches_chord(tui.chord('s', terminal.MOD_CTRL), ev) {
         save_active(mut s)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_LEFT, terminal.MOD_ALT), ev) {
+        cycle_buffer(mut s, -1i64)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_RIGHT, terminal.MOD_ALT), ev) {
+        cycle_buffer(mut s, 1i64)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_PAGE_UP, terminal.MOD_CTRL), ev) {
+        cycle_buffer(mut s, -1i64)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_PAGE_DOWN, terminal.MOD_CTRL), ev) {
+        cycle_buffer(mut s, 1i64)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('w', terminal.MOD_ALT), ev) {
+        close_active(mut s, false)
         return .Redraw
     }
     if code == terminal.KEY_TAB && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0 {
@@ -412,6 +1027,8 @@ fn handle_key(mut s: AppState, code: u32, mods: u8, kind: u8) -> tui.Action need
         }
         if !s.input.is_empty() {
             s.input.clear()
+            s.history_pos = Option<u64>.None
+            s.history_draft = "".clone()
             return .Redraw
         }
         return .None
@@ -419,13 +1036,25 @@ fn handle_key(mut s: AppState, code: u32, mods: u8, kind: u8) -> tui.Action need
     if s.mode is .Editor && s.focus is .Editor {
         return handle_editor_key(mut s, code, mods)
     }
+    if s.focus is .Command && mods == 0u8 && code == terminal.KEY_UP {
+        if history_prev(mut s) { return .Redraw }
+        return .None
+    }
+    if s.focus is .Command && mods == 0u8 && code == terminal.KEY_DOWN {
+        if history_next(mut s) { return .Redraw }
+        return .None
+    }
     let key = tui.KeyEvent { code, mods, kind }
     match s.input.handle_key(key) {
         .Submit => {
             submit(mut s)
             .Redraw
         },
-        .Changed => .Redraw,
+        .Changed => {
+            s.history_pos = Option<u64>.None
+            s.history_draft = "".clone()
+            .Redraw
+        },
         .Cancel => .Redraw,
         .None => .None,
     }
@@ -440,13 +1069,22 @@ pub fn on_event(mut s: AppState, ev: terminal.Event, rx: [u8]) -> tui.Action nee
             let slen = span.len.to_u64()
             if off > rx.len() || slen > rx.len() - off { return .None }
             let pasted = std.text.from_utf8_lossy(rx[off..off + slen])
-            if s.mode is .Editor && s.focus is .Editor {
-                s.editor_text = insert_text(s.editor_text, s.editor_cursor, pasted)
-                s.editor_cursor += pasted.len()
-                s.editor_dirty = true
-                keep_cursor_visible(mut s)
+            if s.palette_open {
+                let _ = s.palette_query.paste(pasted)
+                s.palette_selected = 0u64
+                recompute_palette(mut s)
+                return .Redraw
+            }
+            if s.show_help { return .None }
+            if s.mode is .Editor && s.focus is .Editor && s.buffers.len() > 0 && s.active < s.buffers.len() {
+                let idx = s.active
+                let at = s.buffers[idx].cursor
+                let text = s.buffers[idx].text.clone()
+                let next = insert_text(text, at, pasted)
+                mutate_text(mut s, next, at + pasted.len())
             } else {
                 let _ = s.input.paste(pasted)
+                s.history_pos = Option<u64>.None
             }
             .Redraw
         },
@@ -466,6 +1104,18 @@ fn short_cwd(cwd: str) -> str {
         }
     }
     cwd.clone()
+}
+
+fn short_path(path: str) -> str {
+    let bs: [u8] = path
+    let i = bs.len()
+    while i > 0 {
+        i -= 1
+        if bs[i] == '/' {
+            if i + 1u64 < bs.len() { return path[i + 1u64..].clone() }
+        }
+    }
+    path.clone()
 }
 
 fn gutter_label(n: u64) -> str {
@@ -489,6 +1139,29 @@ fn tone_color(th: tui.Theme, tone: syntax.Tone) -> tui.Color {
         .Deletion => th.danger.foreground,
         .Info => th.accent.foreground,
         _ => th.text.foreground,
+    }
+}
+
+fn cursor_style(th: tui.Theme) -> tui.Style {
+    tui.Style { foreground: th.base, background: th.accent.foreground, bold: true }
+}
+
+fn emit_line_part(mut v: tui.View<Msg>, line: str, start: u64, end: u64, style: tui.Style, cursor_col: u64, show_cursor: bool, th: tui.Theme) {
+    if end <= start { return }
+    if show_cursor && cursor_col >= start && cursor_col < end {
+        if cursor_col > start {
+            v.span(line[start..cursor_col].clone(), style)
+        }
+        let bs: [u8] = line
+        let ce = cursor_col + 1u64
+        while ce < end && (bs[ce] & 0xC0u8) == 0x80u8 { ce += 1u64 }
+        if ce > end { ce = end }
+        v.span(line[cursor_col..ce].clone(), cursor_style(th))
+        if ce < end {
+            v.span(line[ce..end].clone(), style)
+        }
+    } else {
+        v.span(line[start..end].clone(), style)
     }
 }
 
@@ -519,13 +1192,20 @@ fn tab_chip(mut v: tui.View<Msg>, mode: Mode, active: Mode) {
     v.badge(mode_name(mode), tui.Style { foreground: fg, background: bg, bold: is_active })
 }
 
+fn is_open_path(s: AppState, name: str) -> bool {
+    for i in 0..s.buffers.len() {
+        if s.buffers[i].path == name { return true }
+    }
+    false
+}
+
 fn draw_sidebar(s: AppState, mut v: tui.View<Msg>) {
     let th = v.theme()
     v.col(tui.Box { width: .fixed(24), height: .Fill, background: th.sunken, padding: .xy(1, 0) }, { mut v =>
         v.text("FILES", tui.TextOptions { foreground: th.quiet.foreground, bold: true })
         v.text("──────", tui.TextOptions { foreground: th.border })
         let files = s.files
-        let max_show = 12u64
+        let max_show = 9u64
         if files.len() == 0 {
             v.text("(empty)", tui.TextOptions { foreground: th.quiet.foreground })
         }
@@ -533,16 +1213,41 @@ fn draw_sidebar(s: AppState, mut v: tui.View<Msg>) {
         for i in 0..count {
             let entry = files[i]
             let suffix = if entry.kind is .Dir { "/" } else { "" }
-            let label = " ${entry.name}$suffix"
-            let active = entry.name == s.active_file
+            let active = entry.name == active_path(s)
+            let open = is_open_path(s, entry.name)
+            let marker = if active { "▸" } else if open { "•" } else { " " }
+            let label = "$marker ${entry.name}$suffix"
             if active {
                 v.text_untrusted(label, tui.TextOptions { foreground: th.accent.foreground, bold: true })
+            } else if open {
+                v.text_untrusted(label, tui.TextOptions { foreground: th.ok.foreground })
             } else {
                 v.text_untrusted(label, tui.TextOptions { foreground: th.text.foreground })
             }
         }
         if files.len() > max_show {
-            v.text(" +${files.len() - max_show} more", tui.TextOptions { foreground: th.quiet.foreground })
+            v.text("  +${files.len() - max_show} more", tui.TextOptions { foreground: th.quiet.foreground })
+        }
+        v.text("", tui.TextOptions {})
+        v.text("BUFFERS", tui.TextOptions { foreground: th.quiet.foreground, bold: true })
+        v.text("───────", tui.TextOptions { foreground: th.border })
+        if s.buffers.len() == 0 {
+            v.text("(none open)", tui.TextOptions { foreground: th.quiet.foreground })
+        }
+        let bshow = if s.buffers.len() > 5u64 { 5u64 } else { s.buffers.len() }
+        for i in 0..bshow {
+            let b = s.buffers[i]
+            let dirty = if b.dirty { "•" } else { "" }
+            let name = short_path(b.path)
+            let label = " ${name}$dirty"
+            if i == s.active {
+                v.text_untrusted(label, tui.TextOptions { foreground: th.accent.foreground, bold: true })
+            } else {
+                v.text_untrusted(label, tui.TextOptions { foreground: th.text.foreground })
+            }
+        }
+        if s.buffers.len() > 5u64 {
+            v.text("  +${s.buffers.len() - 5} more", tui.TextOptions { foreground: th.quiet.foreground })
         }
         v.text("", tui.TextOptions {})
         v.text("BOARD", tui.TextOptions { foreground: th.quiet.foreground, bold: true })
@@ -550,9 +1255,8 @@ fn draw_sidebar(s: AppState, mut v: tui.View<Msg>) {
         let total = s.data.notes.len()
         let tasks = task_count(s.data.notes)
         let done = done_count(s.data.notes)
-        v.text("notes $total", tui.TextOptions { foreground: th.text.foreground })
-        v.text("tasks $tasks · done $done", tui.TextOptions { foreground: th.text.foreground })
-        v.text("theme ${if s.data.theme_light { "light" } else { "dark" }}", tui.TextOptions { foreground: th.quiet.foreground })
+        v.text("notes $total · tasks $tasks", tui.TextOptions { foreground: th.text.foreground })
+        v.text("done $done · theme ${if s.data.theme_light { "light" } else { "dark" }}", tui.TextOptions { foreground: th.quiet.foreground })
     })
 }
 
@@ -573,72 +1277,100 @@ fn pane_title(mut v: tui.View<Msg>, title: str, subtitle: str) {
     })
 }
 
+fn buffer_chip(mut v: tui.View<Msg>, buffer: Buffer, active: bool) {
+    let th = v.theme()
+    let mark = if buffer.dirty { "*" } else { "" }
+    let label = " ${short_path(buffer.path)}$mark "
+    if active {
+        v.badge(label, tui.Style { foreground: th.accent.foreground, background: th.selected, bold: true })
+    } else {
+        v.badge(label, tui.Style { foreground: th.quiet.foreground, background: th.raised })
+    }
+}
+
 fn draw_editor_pane(s: AppState, mut v: tui.View<Msg>) {
     let th = v.theme()
-    let cur_line = cursor_line(s.editor_text, s.editor_cursor)
-    let cur_col = cursor_col(s.editor_text, s.editor_cursor)
     v.col(tui.Box { width: .Fill, height: .Fill, background: th.base }, { mut v =>
-        let name = if s.active_file.len() > 0 { s.active_file } else { "(no file open)" }
-        let badge = if s.editor_dirty { "  modified" } else { "" }
-        let pos = "Ln ${cur_line + 1u64}, Col ${cur_col + 1u64} · ${if s.focus is .Editor { "EDITING" } else { "VIEW" }}"
-        pane_title(mut v, "EDITOR", "$name$badge")
-        v.row(tui.Box { width: .Fill, height: .fixed(1), padding: .xy(1, 0) }, { mut v =>
-            v.spacer(.Fill, .fixed(1))
-            v.text(pos, tui.TextOptions { foreground: th.quiet.foreground })
-        })
-        if s.active_file.len() == 0 {
+        if s.buffers.len() == 0 || s.active >= s.buffers.len() {
+            pane_title(mut v, "EDITOR", "(no file open)")
             v.text("", tui.TextOptions {})
             v.text("  No file is open yet.", tui.TextOptions { foreground: th.text.foreground })
-            v.text("  Try:  /open main.blood   ·   /new notes/todo.md   ·   /term ls", tui.TextOptions { foreground: th.quiet.foreground })
-            v.text("  Or press Tab from the command bar to start typing in a new file.", tui.TextOptions { foreground: th.quiet.foreground })
+            v.text("  Try:  /open main.blood   ·   /new notes/todo.md   ·   Ctrl+P palette", tui.TextOptions { foreground: th.quiet.foreground })
+            v.text("  Or press F2 or Ctrl+P to fuzzy-find a workspace file.", tui.TextOptions { foreground: th.quiet.foreground })
+            v.text("", tui.TextOptions {})
+            v.text("  Recent shell output lives in Ctrl+2 Terminal; notes in Ctrl+3.", tui.TextOptions { foreground: th.quiet.foreground })
             return
         }
+        let idx = s.active
+        let active_buffer = s.buffers[idx]
+        let name = active_buffer.path.clone()
+        let badge = if active_buffer.dirty { "  modified" } else { "" }
+        let cur_line = cursor_line(active_buffer.text, active_buffer.cursor)
+        let cur_col = cursor_col(active_buffer.text, active_buffer.cursor)
+        pane_title(mut v, "EDITOR", "$name$badge")
+        v.row(tui.Box { width: .Fill, height: .fixed(1), padding: .xy(1, 0), gap: 1, align: .Center }, { mut v =>
+            let chip_count = if s.buffers.len() > 5u64 { 5u64 } else { s.buffers.len() }
+            for i in 0..chip_count {
+                let b = s.buffers[i]
+                buffer_chip(mut v, b, i == idx)
+            }
+            if s.buffers.len() > chip_count {
+                v.text("+${s.buffers.len() - chip_count}", tui.TextOptions { foreground: th.quiet.foreground })
+            }
+            v.spacer(.Fill, .fixed(1))
+            let pos = "Ln ${cur_line + 1u64}, Col ${cur_col + 1u64} · ${if s.focus is .Editor { "EDITING" } else { "VIEW" }}"
+            v.text(pos, tui.TextOptions { foreground: th.quiet.foreground })
+        })
         v.scroll("editor-scroll", tui.Scroll {
             width: .Fill,
             height: .Fill,
             background: th.base,
             padding: .xy(1, 0),
-            offset_y: s.editor_scroll.to_u32(),
+            offset_y: active_buffer.scroll.to_u32(),
             scrollbar: true,
         }, { mut v =>
-            let lines = split_lines(s.editor_text)
-            let lang = language_for(s.active_file)
+            let lines = split_lines(active_buffer.text)
+            let lang = language_for(active_buffer.path)
             let lx = syntax.start(lang)
             let spans = Vec.with_capacity<syntax.Span>(32)
             let total = lines.len()
-            let start = if s.editor_scroll < total { s.editor_scroll } else { if total > 0 { total - 1u64 } else { 0u64 } }
+            let start = if active_buffer.scroll < total { active_buffer.scroll } else { if total > 0 { total - 1u64 } else { 0u64 } }
             let max_lines = 400u64
             let shown = 0u64
             let li = start
             while li < total && shown < max_lines {
                 let line = lines[li]
                 syntax.lex_line(mut lx, line, mut spans)
-                let bg = if li == cur_line { th.raised } else { th.base }
+                let is_cur = li == cur_line
+                let bg = if is_cur { th.raised } else { th.base }
                 let g = v.open_rich(tui.TextOptions {
                     width: .Fill,
                     height: .fixed(1),
                     background: bg,
                     foreground: th.text.foreground,
                 })
-                let gutter_fg = if li == cur_line { th.accent.foreground } else { th.quiet.foreground }
-                v.span(gutter_label(li + 1u64), tui.Style { foreground: gutter_fg, bold: li == cur_line })
-                let cursor = 0u64
+                let gutter_fg = if is_cur { th.accent.foreground } else { th.quiet.foreground }
+                v.span(gutter_label(li + 1u64), tui.Style { foreground: gutter_fg, bold: is_cur })
+                let cursor_at = 0u64
                 let nspans = spans.len()
                 for si in 0..nspans {
                     let sp = spans[si]
-                    if sp.start > cursor && sp.start <= line.len() {
-                        let piece = line[cursor..sp.start].clone()
-                        v.span(piece, tui.Style { foreground: th.text.foreground })
+                    if sp.start > cursor_at && sp.start <= line.len() {
+                        let style = tui.Style { foreground: th.text.foreground }
+                        emit_line_part(mut v, line, cursor_at, sp.start, style, cur_col, is_cur, th)
                     }
                     if sp.end > sp.start && sp.end <= line.len() {
-                        let piece = line[sp.start..sp.end].clone()
-                        v.span(piece, tui.Style { foreground: tone_color(th, sp.tone), bold: sp.tone is .Keyword })
+                        let style = tui.Style { foreground: tone_color(th, sp.tone), bold: sp.tone is .Keyword }
+                        emit_line_part(mut v, line, sp.start, sp.end, style, cur_col, is_cur, th)
                     }
-                    if sp.end > cursor { cursor = sp.end }
+                    if sp.end > cursor_at { cursor_at = sp.end }
                 }
-                if cursor < line.len() {
-                    let rest = line[cursor..].clone()
-                    v.span(rest, tui.Style { foreground: th.text.foreground })
+                if cursor_at < line.len() {
+                    let style = tui.Style { foreground: th.text.foreground }
+                    emit_line_part(mut v, line, cursor_at, line.len(), style, cur_col, is_cur, th)
+                }
+                if is_cur && cur_col >= line.len() {
+                    v.span(" ", cursor_style(th))
                 }
                 v.end_rich(move g)
                 li += 1u64
@@ -648,19 +1380,19 @@ fn draw_editor_pane(s: AppState, mut v: tui.View<Msg>) {
                 v.text("  … ${total - (start + shown)} more lines", tui.TextOptions { foreground: th.quiet.foreground })
             }
         })
-        v.text("  Tab: command bar / editor   ·   Ctrl+S: save   ·   Ctrl+1..4: workspaces   ·   F1: help", tui.TextOptions { foreground: th.quiet.foreground })
+        v.text("  Tab/Esc bar · Ctrl+S save · Ctrl+Z/Y undo/redo · Ctrl+P palette · Ctrl+1..4 workspaces", tui.TextOptions { foreground: th.quiet.foreground })
     })
 }
 
 fn draw_terminal_pane(s: AppState, mut v: tui.View<Msg>) {
     let th = v.theme()
     v.col(tui.Box { width: .Fill, height: .Fill, background: th.base }, { mut v =>
-        pane_title(mut v, "TERMINAL", "commands run in the workspace directory · newest first")
+        pane_title(mut v, "TERMINAL", "commands run in the workspace directory · newest first · 120s limit")
         if s.terminal_log.len() == 0 {
             v.text("", tui.TextOptions {})
             v.text("  Shell output appears here.", tui.TextOptions { foreground: th.text.foreground })
             v.text("  Type a command in the bar below:  !ls -la   ·   pwd   ·   run tests", tui.TextOptions { foreground: th.quiet.foreground })
-            v.text("  Or ask Sanguine:  show files   ·   git status   ·   what changed", tui.TextOptions { foreground: th.quiet.foreground })
+            v.text("  Or ask Sanguine:  show files   ·   git status   ·   /clear wipes this log", tui.TextOptions { foreground: th.quiet.foreground })
             return
         }
         v.scroll("term-scroll", tui.Scroll {
@@ -689,12 +1421,12 @@ fn draw_terminal_pane(s: AppState, mut v: tui.View<Msg>) {
                     v.text_untrusted(label, tui.TextOptions { width: .Fill, height: .fixed(1), foreground: out_fg })
                 }
                 if out_count > shown {
-                    v.text("  … output clipped; copy larger output to a file if needed", tui.TextOptions { foreground: th.quiet.foreground })
+                    v.text("  … output clipped; redirect to a file for the full text", tui.TextOptions { foreground: th.quiet.foreground })
                 }
                 v.text("", tui.TextOptions {})
             }
         })
-        v.text("  /run <cmd> or !<cmd> runs a shell command   ·   /mode editor|notes|relay", tui.TextOptions { foreground: th.quiet.foreground })
+        v.text("  /run <cmd> or !<cmd> runs a shell command   ·   Up/Down recalls command history", tui.TextOptions { foreground: th.quiet.foreground })
     })
 }
 
@@ -740,7 +1472,7 @@ fn draw_notes_pane(s: AppState, mut v: tui.View<Msg>) {
                 v.end_rich(move g)
             }
         })
-        v.text("  /note <text>   ·   /todo <text>   ·   /done <id>   ·   notes persist in .sanguine/workspace.json", tui.TextOptions { foreground: th.quiet.foreground })
+        v.text("  /note <text>   /todo <text>   /done <id>   ·   persists in .sanguine/workspace.json", tui.TextOptions { foreground: th.quiet.foreground })
     })
 }
 
@@ -759,24 +1491,25 @@ fn draw_relay_pane(s: AppState, mut v: tui.View<Msg>) {
         })
         v.text("", tui.TextOptions {})
         if s.relay_running {
-            v.text("  Open locally, or replace 127.0.0.1 with this machine's LAN IP to share:", tui.TextOptions { foreground: th.text.foreground })
-            v.text("    http://127.0.0.1:${s.relay_port}/", tui.TextOptions { foreground: th.ok.foreground, bold: true })
-            v.text("  JSON snapshot:  http://127.0.0.1:${s.relay_port}/snapshot.json", tui.TextOptions { foreground: th.link.foreground })
+            v.text("  Pair-code-gated dashboard (auto-refreshes every 3s):", tui.TextOptions { foreground: th.text.foreground })
+            v.text("    http://127.0.0.1:${s.relay_port}/?pair=${s.pair_code}", tui.TextOptions { foreground: th.ok.foreground, bold: true })
+            v.text("  JSON snapshot:  http://127.0.0.1:${s.relay_port}/snapshot.json?pair=${s.pair_code}", tui.TextOptions { foreground: th.link.foreground })
             v.text("  Health check:   http://127.0.0.1:${s.relay_port}/health", tui.TextOptions { foreground: th.link.foreground })
             v.text("", tui.TextOptions {})
             v.text("  Relay process PID: ${s.relay_pid}", tui.TextOptions { foreground: th.text.foreground })
-            v.text("  The dashboard is read-only and re-reads .sanguine/workspace.json on every request.", tui.TextOptions { foreground: th.quiet.foreground })
-            v.text("  Plain HTTP prototype bound to all interfaces; share only on trusted networks.", tui.TextOptions { foreground: th.quiet.foreground })
+            v.text("  Remote visitors need ?pair= or the X-Sanguine-Pair header; bare / shows an unlock page.", tui.TextOptions { foreground: th.quiet.foreground })
+            v.text("  Responses carry no-store, nosniff, CSP, and frame-deny headers. Plain HTTP only.", tui.TextOptions { foreground: th.quiet.foreground })
+            v.text("  Bound to all interfaces for LAN sharing; use only on trusted networks.", tui.TextOptions { foreground: th.quiet.foreground })
             v.text("", tui.TextOptions {})
-            v.text("  Run /note or /todo and hit refresh in the browser to see updates live.", tui.TextOptions { foreground: th.text.foreground })
+            v.text("  Add /note or /todo and watch the dashboard update within 3 seconds.", tui.TextOptions { foreground: th.text.foreground })
         } else {
             v.text("  The relay is stopped.", tui.TextOptions { foreground: th.text.foreground })
             v.text("", tui.TextOptions {})
-            v.text("  Run /share to start a local HTTP dashboard and JSON snapshot server.", tui.TextOptions { foreground: th.quiet.foreground })
+            v.text("  Run /share to start the pair-gated HTTP dashboard and JSON snapshot.", tui.TextOptions { foreground: th.quiet.foreground })
             v.text("  Run /pair ${s.pair_code} to verify the workspace pair code.", tui.TextOptions { foreground: th.quiet.foreground })
-            v.text("" , tui.TextOptions {})
-            v.text("  When live, the page shows notes/tasks and the active file with escaping for untrusted text.", tui.TextOptions { foreground: th.quiet.foreground })
-            v.text("  Try it from another shell: curl -s http://127.0.0.1:${s.relay_port}/", tui.TextOptions { foreground: th.quiet.foreground })
+            v.text("", tui.TextOptions {})
+            v.text("  The live page previews the active file, tasks, notes, and workspace files.", tui.TextOptions { foreground: th.quiet.foreground })
+            v.text("  Try it from another shell: curl -s \"http://127.0.0.1:${s.relay_port}/?pair=${s.pair_code}\"", tui.TextOptions { foreground: th.quiet.foreground })
         }
         v.text("", tui.TextOptions {})
         v.text("  /share starts or stops the relay child process   ·   Ctrl+4 opens this workspace", tui.TextOptions { foreground: th.quiet.foreground })
@@ -785,7 +1518,9 @@ fn draw_relay_pane(s: AppState, mut v: tui.View<Msg>) {
 
 fn active_placeholder(s: AppState) -> str {
     if s.mode is .Editor && s.focus is .Editor {
-        return "Editing ${s.active_file}".clone()
+        let path = active_path(s)
+        if path.len() > 0 { return "Editing $path · Tab focuses command bar · Ctrl+P palette".clone() }
+        return "No buffer open · /open <path> or Ctrl+P palette".clone()
     }
     if s.mode is .Terminal {
         return "Run a command or ask: show files, git status, !ls -la".clone()
@@ -794,9 +1529,9 @@ fn active_placeholder(s: AppState) -> str {
         return "Add: /note <text>  /todo <text>  /done <id>  or /mode editor".clone()
     }
     if s.mode is .Relay {
-        return "/share to toggle the relay, /pair <code>, /note <text>".clone()
+        return "/share toggles relay · /pair <code> verifies pair · /note <text>".clone()
     }
-    return "Type a command or question… (/help)".clone()
+    return "Type a command or question… (Ctrl+P palette · F1 help)".clone()
 }
 
 fn draw_command_bar(s: AppState, mut v: tui.View<Msg>) {
@@ -807,6 +1542,8 @@ fn draw_command_bar(s: AppState, mut v: tui.View<Msg>) {
     v.row(tui.Box { width: .Fill, height: .fixed(1), background: th.raised, padding: .x(1), gap: 1, align: .Center }, { mut v =>
         if s.mode is .Editor && s.focus is .Editor {
             v.text("EDIT", tui.TextOptions { foreground: th.ok.foreground, bold: true })
+        } else if s.palette_open {
+            v.text("PAL", tui.TextOptions { foreground: th.warn.foreground, bold: true })
         } else {
             v.text("❯", tui.TextOptions { foreground: th.accent.foreground, bold: true })
         }
@@ -821,7 +1558,8 @@ fn draw_status_bar(s: AppState, mut v: tui.View<Msg>) {
     let status_fg = if s.status_ok { th.ok.foreground } else { th.danger.foreground }
     let focus_label = if s.focus is .Editor { "edit" } else { "bar" }
     let relay_label = if s.relay_running { "relay :${s.relay_port}" } else { "relay off" }
-    let right = "${mode_name(s.mode)} · $focus_label · ${s.pair_code} · $relay_label · F1"
+    let buffer_label = if s.buffers.len() > 0 { "buf ${s.active + 1u64}/${s.buffers.len()}" } else { "no buf" }
+    let right = "${mode_name(s.mode)} · $focus_label · $buffer_label · ${s.pair_code} · $relay_label · F1"
     v.row(tui.Box { width: .Fill, height: .fixed(1), background: th.sunken, padding: .x(1), gap: 1, align: .Center }, { mut v =>
         v.text_untrusted(status_text, tui.TextOptions { width: .Fill, height: .fixed(1), foreground: status_fg, background: th.sunken })
         v.text(right, tui.TextOptions { foreground: th.quiet.foreground, background: th.sunken })
@@ -833,7 +1571,7 @@ fn draw_help(s: AppState, mut v: tui.View<Msg>) {
     let _ = s
     v.overlay("help-overlay", tui.Overlay {
         width: .Fill,
-        height: .fixed(21),
+        height: .fixed(25),
         background: th.overlay,
         border: .Rounded,
         border_color: th.border_focus,
@@ -847,7 +1585,55 @@ fn draw_help(s: AppState, mut v: tui.View<Msg>) {
         for i in 0..lines.len() {
             v.text_untrusted(lines[i], tui.TextOptions { foreground: th.text.foreground })
         }
-        v.text(" Esc / F1 closes · Ctrl+1..4 workspaces · Tab focuses bar", tui.TextOptions { foreground: th.quiet.foreground })
+        v.text(" Esc / F1 closes · Ctrl+P palette · Ctrl+1..4 workspaces · Tab focuses bar", tui.TextOptions { foreground: th.quiet.foreground })
+    })
+}
+
+fn draw_palette(s: AppState, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    v.overlay("palette-overlay", tui.Overlay {
+        width: .Fill,
+        height: .fixed(22),
+        background: th.overlay,
+        border: .Rounded,
+        border_color: th.border_focus,
+        padding: .xy(1, 0),
+        anchor: .Center,
+        backdrop: true,
+        trap_focus: false,
+    }, { mut v =>
+        v.text(" COMMAND PALETTE · files + actions", tui.TextOptions { foreground: th.accent.foreground, bold: true })
+        let query = s.palette_query.text()
+        let qlabel = if query.len() == 0 { "Type to filter files and commands…".clone() } else { query.clone() }
+        let qcolor = if query.len() == 0 { th.quiet.foreground } else { th.warn.foreground }
+        v.text_untrusted(concat(" ❯ ", qlabel), tui.TextOptions { foreground: qcolor, bold: true })
+        v.text(" ──────────────────────────────────────────────────────────────────────", tui.TextOptions { foreground: th.border })
+        let n = s.palette_results.len()
+        if n == 0 {
+            v.text("  No matching files or commands.", tui.TextOptions { foreground: th.quiet.foreground })
+        }
+        let window = 14u64
+        let start = 0u64
+        if s.palette_selected >= window { start = s.palette_selected - window + 1u64 }
+        let end = if start + window < n { start + window } else { n }
+        for row in start..end {
+            let idx = s.palette_results[row]
+            let label = s.palette_labels[idx].clone()
+            let kind_mark = if s.palette_kinds[idx] == 1u8 { "file" } else { "cmd " }
+            if row == s.palette_selected {
+                v.text_untrusted(concat(concat(" ▸ [$kind_mark] ", label), ""), tui.TextOptions {
+                    background: th.selected,
+                    foreground: th.accent.foreground,
+                    bold: true,
+                })
+            } else {
+                v.text_untrusted(concat("   [$kind_mark] $label", ""), tui.TextOptions { foreground: th.text.foreground })
+            }
+        }
+        v.text(" ──────────────────────────────────────────────────────────────────────", tui.TextOptions { foreground: th.border })
+        let count_label = "${n} result(s) · ${s.palette_labels.len()} indexed"
+        v.text(count_label, tui.TextOptions { foreground: th.quiet.foreground })
+        v.text(" ↑/↓ select · Enter open/run · Esc close", tui.TextOptions { foreground: th.quiet.foreground })
     })
 }
 
@@ -862,6 +1648,7 @@ fn draw_inner(s: AppState, mut v: tui.View<Msg>) {
         draw_command_bar(s, mut v)
         draw_status_bar(s, mut v)
         if s.show_help { draw_help(s, mut v) }
+        if s.palette_open { draw_palette(s, mut v) }
     })
 }
 
