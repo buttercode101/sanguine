@@ -127,6 +127,7 @@ pub fn new_state() -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Rand
     let pwd = run_shell("pwd", ".")
     let cwd = if pwd.ok && pwd.output.trim().len() > 0 { pwd.output.trim().clone() } else { ".".clone() }
     let data = ensure_workspace()
+    let _ = save_command_catalog()  // Ensure command catalog is saved
     let buffers = Vec.with_capacity<Buffer>(8)
     let active = 0u64
     let open_count = if data.open_files.len() > 12u64 { 12u64 } else { data.open_files.len() }
