@@ -57,6 +57,9 @@ The layout has a header with workspace tabs and pair code, a file sidebar, the a
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
 | `Ctrl+Left/Right` | Move by word |
 | `Ctrl+Backspace` / `Ctrl+Delete` | Delete word before / at cursor |
+| `Alt+D` | Duplicate the current line |
+| `Alt+Up` / `Alt+Down` | Move the current line up / down |
+| `Ctrl+Shift+K` | Delete the current line |
 | `Alt+Left/Right`, `Ctrl+PageUp/PageDown` | Cycle open buffers |
 | `Alt+W` | Close the active buffer (guards unsaved changes) |
 | `Ctrl+P` or `F2` | Open the fuzzy command palette |

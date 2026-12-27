@@ -54,7 +54,7 @@ test "relay html escapes note text" {
         notes,
         active_file: "a&b.blood".clone(),
         theme_light: false,
-        pair_code: "SANG-4242".clone(),
+        pair_code: "SANG-ABCD-1234-EF01".clone(),
         open_files: Vec.new(),
         history: Vec.new(),
         version: WORKSPACE_VERSION,

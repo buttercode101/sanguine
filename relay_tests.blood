@@ -9,7 +9,8 @@ fn body_text(resp: http.Response) -> str {
 
 test "relay gates dashboard and snapshot behind the pair code" {
     provide { std.sys.Host, RelayApp } {
-        let expected = workspace_pair_code(load_workspace())
+        let data = ensure_workspace()
+        let expected = workspace_pair_code(data)
 
         let home = http.call(.Get, "/")
         assert home.status == 401

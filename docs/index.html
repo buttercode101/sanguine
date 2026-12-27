@@ -3,288 +3,443 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Sanguine - Local Terminal, Editor, Notes & Relay</title>
+  <title>Sanguine — Local Terminal, Editor, Notes & Relay Workspace</title>
+  <meta name="description" content="Sanguine is a keyboard-driven local workspace suite: multi-buffer editor, terminal, notes board, command palette, and a pair-code-gated relay dashboard. 100% offline.">
   <style>
     :root {
-      --bg: #0d1117;
-      --fg: #e0e0e0;
+      --bg: #070a10;
+      --bg-soft: #0d1422;
+      --fg: #e8edf5;
+      --muted: #8d99af;
       --accent: #ff5d6c;
-      --accent-dark: #ff3d5b;
-      --accent-light: #ff8a9a;
-      --border: #2d3748;
-      --code-bg: #1a202c;
-      --card-bg: #1e293b;
-      --card-border: #334155;
+      --accent-soft: #ff8a9a;
+      --blue: #8ab4ff;
+      --green: #7ee787;
+      --gold: #ffd166;
+      --border: #1d2940;
+      --card: #0e1422;
+      --code: #080c14;
     }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
     body {
       margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       background: var(--bg);
       color: var(--fg);
-      line-height: 1.6;
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
     }
-    .container {
-      max-width: 1200px;
-      margin: 0 auto;
-      padding: 2rem;
+    a { color: var(--blue); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .container { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+
+    /* Nav */
+    nav {
+      display: flex; align-items: center; gap: 18px;
+      padding: 16px 28px;
+      background: rgba(7,10,16,.85);
+      border-bottom: 1px solid var(--border);
+      position: sticky; top: 0; z-index: 10;
+      backdrop-filter: blur(8px);
     }
-    header {
-      text-align: center;
-      margin-bottom: 3rem;
-    }
-    h1 {
-      font-size: 3.5rem;
+    nav .logo {
+      font-weight: 700; letter-spacing: .12em; font-size: 15px;
       color: var(--accent);
-      margin: 0;
-      letter-spacing: -1px;
     }
-    .subtitle {
-      font-size: 1.2rem;
-      color: #94a3b8;
-      margin-top: 0.5rem;
-    }
-    .hero {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      margin-bottom: 3rem;
-    }
-    .hero h2 {
-      font-size: 2rem;
-      color: var(--accent);
-      margin: 0.5rem 0;
-    }
-    .hero p {
-      max-width: 800px;
+    nav .spacer { flex: 1; }
+    nav a { font-size: 13px; color: var(--muted); }
+    nav a:hover { color: var(--fg); }
+
+    /* Hero */
+    header.hero {
+      padding: 96px 24px 72px;
       text-align: center;
-      color: #e2e8f0;
-      line-height: 1.6;
+      background:
+        radial-gradient(1200px 400px at 50% -100px, rgba(255,93,108,.14), transparent 70%),
+        var(--bg);
+      border-bottom: 1px solid var(--border);
     }
-    .features {
+    .hero .eyebrow {
+      display: inline-block;
+      color: var(--green);
+      border: 1px solid #2e5b3f;
+      background: #0d2416;
+      border-radius: 999px;
+      padding: 4px 14px;
+      font-size: 12px;
+      letter-spacing: .08em;
+      margin-bottom: 22px;
+    }
+    .hero h1 {
+      margin: 0 0 14px;
+      font-size: clamp(44px, 8vw, 76px);
+      letter-spacing: -.02em;
+      color: var(--fg);
+    }
+    .hero h1 .accent { color: var(--accent); }
+    .hero .tagline {
+      max-width: 720px;
+      margin: 0 auto 34px;
+      color: var(--muted);
+      font-size: 17px;
+    }
+    .hero .tagline b { color: var(--fg); }
+    .hero .cta-row { display: flex; gap: 14px; justify-content: center; flex-wrap: wrap; }
+    .btn {
+      display: inline-block;
+      border-radius: 10px;
+      padding: 12px 22px;
+      font-size: 14px;
+      font-weight: 700;
+      border: 1px solid var(--border);
+      color: var(--fg);
+      background: var(--card);
+      transition: transform .15s ease, box-shadow .15s ease;
+    }
+    .btn.primary {
+      background: var(--accent);
+      color: #12060a;
+      border-color: transparent;
+    }
+    .btn:hover { transform: translateY(-2px); box-shadow: 0 10px 24px rgba(0,0,0,.35); text-decoration: none; }
+
+    .quickstart {
+      margin: 42px auto 0;
+      max-width: 640px;
+      text-align: left;
+      background: var(--code);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px 20px;
+      font-size: 14px;
+      color: #cfd9e8;
+      box-shadow: 0 18px 50px rgba(0,0,0,.4);
+    }
+    .quickstart .cm { color: var(--muted); }
+    .quickstart .k { color: var(--accent); }
+    .quickstart .s { color: var(--green); }
+
+    /* Sections */
+    section { padding: 72px 0; }
+    section.alt { background: var(--bg-soft); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+    .section-head { text-align: center; margin-bottom: 44px; }
+    .section-head h2 {
+      margin: 0 0 10px;
+      font-size: 30px;
+      color: var(--fg);
+    }
+    .section-head p { color: var(--muted); margin: 0; }
+
+    .grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
-      gap: 2rem;
-      margin-bottom: 3rem;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 20px;
     }
-    .feature {
-      background: var(--card-bg);
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 24px;
+      transition: transform .2s ease, box-shadow .2s ease, border-color .2s ease;
+    }
+    .card:hover {
+      transform: translateY(-4px);
+      box-shadow: 0 14px 34px rgba(0,0,0,.35);
+      border-color: #2a3b5e;
+    }
+    .card h3 { margin: 0 0 8px; font-size: 17px; color: var(--accent); }
+    .card p { margin: 0 0 14px; color: var(--muted); font-size: 14px; }
+    .card ul { margin: 0; padding-left: 18px; color: #b7c4d8; font-size: 13px; }
+    .card li { margin: 6px 0; }
+    .card .tagline-chip {
+      display: inline-block;
+      font-size: 11px;
+      letter-spacing: .08em;
+      text-transform: uppercase;
+      color: var(--blue);
+      background: #1a2438;
+      border-radius: 6px;
+      padding: 2px 8px;
+      margin-bottom: 12px;
+    }
+
+    /* Shortcut table */
+    .shortcuts {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 12px;
+    }
+    .sc {
+      display: flex; align-items: center; gap: 12px;
+      background: var(--card);
       border: 1px solid var(--border);
       border-radius: 12px;
-      padding: 1.5rem;
-      transition: all 0.3s ease;
+      padding: 12px 16px;
+      font-size: 14px;
     }
-    .feature:hover {
-      transform: translateY(-3px);
-      box-shadow: 0 10px 20px rgba(0,0,0,0.2);
+    .sc kbd {
+      background: var(--code);
+      border: 1px solid #2a3854;
+      border-bottom-width: 2px;
+      border-radius: 7px;
+      padding: 3px 10px;
+      color: var(--gold);
+      font-family: inherit;
+      font-size: 13px;
+      white-space: nowrap;
     }
-    .feature h3 {
-      color: var(--accent);
-      margin-top: 0;
-      margin-bottom: 1rem;
-    }
-    .feature ul {
-      padding-left: 1.5rem;
-    }
-    .keyboard-shortcuts {
-      background: var(--card-bg);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 1.5rem;
-      margin-bottom: 3rem;
-    }
-    .keyboard-shortcuts h3 {
-      color: var(--accent);
-      margin-bottom: 1rem;
-    }
-    .shortcuts-grid {
+    .sc span { color: var(--muted); }
+
+    /* Stats strip */
+    .stats {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-      gap: 1rem;
+      gap: 16px;
     }
-    .shortcut-row {
-      display: flex;
-      align-items: center;
-      gap: 0.5rem;
-      padding: 0.5rem 0;
-    }
-    .shortcut-row span {
-      font-family: monospace;
-      color: var(--accent);
-    }
-    .footer {
+    .stat {
       text-align: center;
-      color: #94a3b8;
-      margin-top: 3rem;
-      padding-top: 3rem;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 22px 16px;
+    }
+    .stat strong { display: block; font-size: 34px; color: var(--blue); }
+    .stat span { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .1em; }
+
+    /* Comparison */
+    .compare { width: 100%; border-collapse: collapse; font-size: 14px; }
+    .compare th, .compare td {
+      text-align: left;
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    .compare th { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .08em; }
+    .compare td.yes { color: var(--green); }
+    .compare td.no { color: var(--accent); }
+    .compare td.partial { color: var(--gold); }
+    .compare tr td:first-child { color: var(--fg); font-weight: 600; }
+
+    footer {
+      padding: 40px 24px 60px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 13px;
       border-top: 1px solid var(--border);
     }
-    .comparison {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
-      gap: 2rem;
-      margin-bottom: 3rem;
-    }
-    .comparison-item {
-      background: var(--card-bg);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 1.5rem;
-      transition: all 0.3s ease;
-    }
-    .comparison-item:hover {
-      transform: translateY(-3px);
-      box-shadow: 0 10px 20px rgba(0,0,0,0.1);
-    }
-    .comparison-item h3 {
-      color: var(--accent);
-      margin-top: 0;
-      margin-bottom: 1rem;
-    }
-    .footer a {
-      color: var(--accent);
-      text-decoration: none;
-    }
-    .footer a:hover {
-      text-decoration: underline;
-    }
-    @media (max-width: 768px) {
-      header {
-        margin-bottom: 2rem;
-      }
-      .features {
-        grid-template-columns: 1fr;
-      }
+    footer .heart { color: var(--accent); }
+
+    @media (max-width: 720px) {
+      header.hero { padding: 64px 16px 48px; }
+      section { padding: 48px 0; }
     }
   </style>
 </head>
 <body>
-  <div class="container">
-    <header>
-      <h1>Sanguine</h1>
-      <p class="subtitle">A Local Terminal, Editor, Notes & Relay Workspace</p>
-    </header>
+  <nav>
+    <span class="logo">SANGUINE</span>
+    <span class="spacer"></span>
+    <a href="#features">Features</a>
+    <a href="#shortcuts">Shortcuts</a>
+    <a href="#numbers">Numbers</a>
+    <a href="#compare">Compare</a>
+    <a href="#quickstart">Quickstart</a>
+  </nav>
 
-    <div class="hero">
-      <h2>Power Your Terminal</h1>
-      <p>A unified workspace that combines the best of editors, terminals, notes, and remote sharing — all controlled with keyboard shortcuts. No cloud services, no remote access, just pure local productivity.</p>
+  <header class="hero">
+    <span class="eyebrow">● 100% LOCAL &middot; NO CLOUD &middot; NO ACCOUNTS</span>
+    <h1>Your terminal, <span class="accent">unified.</span></h1>
+    <p class="tagline">
+      Sanguine merges the <b>multi-buffer editor</b>, <b>shell</b>, <b>notes & tasks</b>,
+      <b>fuzzy palette</b>, and a <b>pair-code-gated live relay</b> into one keyboard-driven
+      TUI. One binary, zero cloud, everything on your machine.
+    </p>
+    <div class="cta-row">
+      <a class="btn primary" href="#quickstart">Get started</a>
+      <a class="btn" href="#features">Explore features</a>
     </div>
-
-    <div class="features">
-      <div class="feature">
-        <h3>Multi-Buffer Editor</h3>
-        <ul>
-          <li>Open multiple files simultaneously</li>
-          <li>Syntax highlighting for 30+ languages</li>
-          <li>Line numbers, gutter indicators</li>
-          <li>Auto-indent on Enter</li>
-          <li>Word-wise cursor movement (Ctrl+Left/Right)</li>
-        </ul>
-      </div>
-      <div class="feature">
-        <h3>Terminal</h3>
-        <ul>
-          <li>Run commands in workspace directory</li>
-          <li>120s timeout protection</li>
-          <li>Command history recall (Up/Down)</li>
-          <li>Clipboard integration</li>
-          <li>Output history with scrollback</li>
-        </ul>
-      </div>
-      <div class="feature">
-        <h3>Notes & Tasks</h3>
-        <ul>
-          <li>Capture notes with /note <text></li>
-          <li>Add tasks with /todo <text></li>
-          <li>Toggle completion with /done <id></li>
-          <li>Persistent state in .sanguine/workspace.json</li>
-          <li>Fuzzy search & navigation</li>
-        </ul>
-      </div>
-      <div class="feature">
-        <h3>Remote Relay</h3>
-        <ul>
-          <li>Pair-code gated HTTP dashboard</li>
-          <li>Live preview of active file</li>
-          <li>JSON snapshot of workspace state</li>
-          <li>Health check endpoint</li>
-          <li>All traffic encrypted in transit (TLS not included)</li>
-        </ul>
-      </div>
+    <div class="quickstart">
+      <div class="cm"># run the workspace in any directory</div>
+      <div><span class="k">$</span> ./sanguine</div>
+      <div class="cm"># share a live, pair-gated dashboard on your LAN</div>
+      <div><span class="k">$</span> ./sanguine relay <span class="s">--port 8787</span></div>
+      <div class="cm"># or from inside the TUI: /share &middot; health: /health</div>
     </div>
+  </header>
 
-    <div class="keyboard-shortcuts">
-      <h3>Keyboard Shortcuts</h3>
-      <div class="shortcuts-grid">
-        <div class="shortcut-row">
-          <span>Ctrl+1</span>
-          <span>Editor</span>
-        </div>
-        <div class="shortcut-row">
-          <span>Ctrl+2</span>
-          <span>Terminal</span>
-        </div>
-        <div class="shortcut-row">
-          <span>Ctrl+3</span>
-          <span>Notes</span>
-        </div>
-        <div class="shortcut-row">
-          <span>Ctrl+4</span>
-          <span>Relay</span>
-        </div>
-        <div class="shortcut-row">
-          <span>Tab</span>
-          <span>Focus</span>
-        </div>
-        <div class="shortcut-row">
-          <span>Esc</span>
-          <span>Clear/Close</span>
-        </div>
-        <div class="shortcut-row">
-          <span>Ctrl+S</span>
-          <span>Save</span>
-        </div>
-        <div class="shortcut-row">
-          <span>Ctrl+Z/Ctrl+Y</span>
-          <span>Undo/Redo</span>
-        </div>
-        <div class="shortcut-row">
-          <span>F1</span>
-          <span>Help</span>
-        </div>
-        <div class="shortcut-row">
-          <span>Ctrl+P / F2</span>
-          <span>Palette</span>
-        </div>
+  <section id="features">
+    <div class="container">
+      <div class="section-head">
+        <h2>Everything in one workspace</h2>
+        <p>Four workspaces, one keystroke away. <kbd>Ctrl+1</kbd>–<kbd>Ctrl+4</kbd> to switch.</p>
       </div>
-    </div>
-
-    <div class="comparison">
-      <div class="comparison-item">
-        <h3>Zed</h3>
-        <p>Powerful editor with multi-cursor support, but requires cloud sync for collaboration. Limited TUI customization.</p>
-      </div>
-      <div class="comparison-item">
-        <h3>Alacritty</h3>
-        <p>Fast terminal emulator, but lacks editor, notes, and relay features. No built-in file management.</p>
-      </div>
-      <div class="comparison-item">
-        <h3>Warp</h3>
-        <p>Modern terminal with integrated editor, but closed-source and requires internet for many features. Not fully local.</p>
-      </div>
-      <div class="comparison-item">
-        <h3>RustDesk</h3>
-        <p>Remote desktop solution, not a local workspace. Requires internet and server infrastructure.</p>
-      </div>
-      <div class="comparison-item">
-        <h3>AppFlowy</h3>
-        <p>Notion-like workspace, but heavy, cloud-dependent, and not optimized for terminal/editor workflows.</p>
+      <div class="grid">
+        <div class="card">
+          <span class="tagline-chip">Ctrl+1 · Editor</span>
+          <h3>Multi-buffer Editor</h3>
+          <p>Open many files side by side in buffers with UTF-8-safe editing.</p>
+          <ul>
+            <li>Syntax highlighting for 30+ languages</li>
+            <li>Undo/redo with 64-step history per buffer</li>
+            <li>Word-wise navigation (Ctrl+Left/Right)</li>
+            <li>Auto-indent, find (<kbd>F3</kbd> repeats), go-to-line</li>
+            <li>Dirty-state guards and atomic saves</li>
+          </ul>
+        </div>
+        <div class="card">
+          <span class="tagline-chip">Ctrl+2 · Terminal</span>
+          <h3>Bounded Terminal</h3>
+          <p>Run real shell commands in the workspace directory, safely.</p>
+          <ul>
+            <li>120s timeout so nothing hangs the TUI</li>
+            <li>Captured stdout + stderr with exit codes</li>
+            <li>Up/Down command history recall</li>
+            <li><kbd>!</kbd>prefix for one-shot shell lines</li>
+            <li>Output log you can clear with <kbd>/clear</kbd></li>
+          </ul>
+        </div>
+        <div class="card">
+          <span class="tagline-chip">Ctrl+3 · Notes</span>
+          <h3>Notes & Tasks Board</h3>
+          <p>A persistent local board for everything on your mind.</p>
+          <ul>
+            <li><kbd>/note</kbd> capture · <kbd>/todo</kbd> tasks · <kbd>/done</kbd> toggle</li>
+            <li>Atomic JSON persistence with backup recovery</li>
+            <li>Survives crashes via mirrored <code>.bak</code></li>
+            <li>Counts and completion state in the sidebar</li>
+          </ul>
+        </div>
+        <div class="card">
+          <span class="tagline-chip">Ctrl+4 · Relay</span>
+          <h3>Pair-gated Relay</h3>
+          <p>Share the live workspace with a browser on your LAN.</p>
+          <ul>
+            <li>High-entropy <code>SANG-XXXX-XXXX-XXXX</code> pair codes</li>
+            <li>Live dashboard: active file, tasks, notes, files</li>
+            <li><code>/snapshot.json</code> machine-readable state</li>
+            <li>Hardened headers: CSP, nosniff, frame-deny</li>
+            <li><code>/health</code> endpoint for liveness probes</li>
+          </ul>
+        </div>
+        <div class="card">
+          <span class="tagline-chip">Ctrl+P · Palette</span>
+          <h3>Fuzzy Command Palette</h3>
+          <p>Find files and commands without leaving the keyboard.</p>
+          <ul>
+            <li>Smart fuzzy ranking over files + commands</li>
+            <li>Ranking results window with selection state</li>
+            <li>Preloads argument-taking commands</li>
+            <li>Bracketed-paste aware input</li>
+          </ul>
+        </div>
+        <div class="card">
+          <span class="tagline-chip">Intent bar</span>
+          <h3>Natural Language</h3>
+          <p>Type what you mean; the local planner turns it into actions.</p>
+          <ul>
+            <li>&ldquo;show files&rdquo; &middot; &ldquo;run tests&rdquo; &middot; &ldquo;git status&rdquo;</li>
+            <li>&ldquo;disk space&rdquo; &middot; &ldquo;memory&rdquo; &middot; &ldquo;processes&rdquo; &middot; &ldquo;uptime&rdquo;</li>
+            <li>&ldquo;open notes&rdquo; &middot; &ldquo;open editor&rdquo; &middot; &ldquo;share workspace&rdquo;</li>
+            <li>Deterministic, transparent, and offline — no fake AI</li>
+          </ul>
+        </div>
       </div>
     </div>
+  </section>
 
-    <div class="footer">
-      <p>Sanguine is built with <strong>Blood</strong> - a local language for building terminal applications. It compiles to native binaries on Linux aarch64.</p>
-      <p>Visit <a href="https://github.com/buttercode101/sanguine" target="_blank">GitHub</a> for code, documentation, and downloads.</p>
+  <section id="shortcuts" class="alt">
+    <div class="container">
+      <div class="section-head">
+        <h2>Keyboard first</h2>
+        <p>Every feature reachable in one or two keystrokes. <kbd>F1</kbd> shows the in-app reference.</p>
+      </div>
+      <div class="shortcuts">
+        <div class="sc"><kbd>Ctrl+1/2/3/4</kbd><span>Switch Editor / Terminal / Notes / Relay</span></div>
+        <div class="sc"><kbd>Tab</kbd><span>Toggle command bar ↔ editor focus</span></div>
+        <div class="sc"><kbd>Ctrl+P</kbd> / <kbd>F2</kbd><span>Fuzzy palette</span></div>
+        <div class="sc"><kbd>F3</kbd><span>Repeat last search</span></div>
+        <div class="sc"><kbd>F1</kbd><span>Command reference</span></div>
+        <div class="sc"><kbd>Ctrl+S</kbd><span>Save active buffer</span></div>
+        <div class="sc"><kbd>Ctrl+Z</kbd> / <kbd>Ctrl+Y</kbd><span>Undo / redo</span></div>
+        <div class="sc"><kbd>Ctrl+Left/Right</kbd><span>Move by word</span></div>
+        <div class="sc"><kbd>Ctrl+Backspace</kbd><span>Delete word before cursor</span></div>
+        <div class="sc"><kbd>Alt+Left/Right</kbd><span>Cycle open buffers</span></div>
+        <div class="sc"><kbd>Alt+W</kbd><span>Close active buffer</span></div>
+        <div class="sc"><kbd>Up/Down</kbd><span>Recall command history</span></div>
+        <div class="sc"><kbd>Esc</kbd><span>Clear bar / close overlays</span></div>
+        <div class="sc"><kbd>Ctrl+C</kbd><span>Quit</span></div>
+      </div>
     </div>
-  </div>
+  </section>
+
+  <section id="numbers">
+    <div class="container">
+      <div class="section-head">
+        <h2>Built like production software</h2>
+        <p>Numbers from the current tree — the suite ships green.</p>
+      </div>
+      <div class="stats">
+        <div class="stat"><strong>27</strong><span>passing tests</span></div>
+        <div class="stat"><strong>0</strong><span>failures</span></div>
+        <div class="stat"><strong>30+</strong><span>highlighted languages</span></div>
+        <div class="stat"><strong>120s</strong><span>shell timeout cap</span></div>
+        <div class="stat"><strong>2MiB</strong><span>file-size guard</span></div>
+        <div class="stat"><strong>48-bit</strong><span>pair-code entropy</span></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="compare" class="alt">
+    <div class="container">
+      <div class="section-head">
+        <h2>Why Sanguine</h2>
+        <p>Other tools do one slice. Sanguine is the whole local pie in one binary.</p>
+      </div>
+      <table class="compare">
+        <thead>
+          <tr><th>Capability</th><th>Sanguine</th><th>Zed</th><th>Alacritty</th><th>Warp</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Fully offline</td><td class="yes">Yes</td><td class="yes">Yes</td><td class="yes">Yes</td><td class="no">No</td></tr>
+          <tr><td>Built-in editor</td><td class="yes">Yes</td><td class="yes">Yes</td><td class="no">No</td><td class="partial">Partial</td></tr>
+          <tr><td>Built-in shell with timeout</td><td class="yes">Yes</td><td class="no">No</td><td class="yes">Yes</td><td class="yes">Yes</td></tr>
+          <tr><td>Notes & tasks board</td><td class="yes">Yes</td><td class="no">No</td><td class="no">No</td><td class="no">No</td></tr>
+          <tr><td>Fuzzy palette</td><td class="yes">Yes</td><td class="yes">Yes</td><td class="no">No</td><td class="partial">Partial</td></tr>
+          <tr><td>Pair-gated live dashboard</td><td class="yes">Yes</td><td class="no">No</td><td class="no">No</td><td class="no">No</td></tr>
+          <tr><td>Natural-language commands</td><td class="yes">Yes</td><td class="no">No</td><td class="no">No</td><td class="yes">Yes*</td></tr>
+          <tr><td>Single static binary</td><td class="yes">Yes</td><td class="no">No</td><td class="yes">Yes</td><td class="no">No</td></tr>
+          <tr><td>Crash-safe persistence</td><td class="yes">Yes</td><td class="partial">Partial</td><td class="no">No</td><td class="no">No</td></tr>
+        </tbody>
+      </table>
+      <p style="color:var(--muted);font-size:12px;margin-top:14px">*Warp's AI commands are cloud-based; Sanguine's planner is deterministic and local.</p>
+    </div>
+  </section>
+
+  <section id="quickstart">
+    <div class="container">
+      <div class="section-head">
+        <h2>Quickstart</h2>
+        <p>One binary. No install step, no dependencies, no accounts.</p>
+      </div>
+      <div class="quickstart" style="max-width:none">
+        <div class="cm"># launch the TUI workspace</div>
+        <div><span class="k">$</span> cd your-project && /path/to/sanguine</div>
+        <div class="cm"># health-check the workspace</div>
+        <div><span class="k">$</span> sanguine doctor</div>
+        <div class="cm"># print the pair code / JSON snapshot</div>
+        <div><span class="k">$</span> sanguine pair</div>
+        <div><span class="k">$</span> sanguine snapshot</div>
+        <div class="cm"># serve the pair-gated relay dashboard</div>
+        <div><span class="k">$</span> sanguine relay --port 8787</div>
+        <div class="cm"># inside the TUI</div>
+        <div><span class="s">/help</span> &nbsp;<span class="s">/open main.blood</span> &nbsp;<span class="s">/todo ship it</span> &nbsp;<span class="s">/share</span></div>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <p>Built with <span class="heart">Blood</span> — a local language that compiles to a native binary.</p>
+    <p>Sanguine · workspace suite · no cloud dependency, ever.</p>
+  </footer>
 </body>
 </html>

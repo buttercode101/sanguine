@@ -47,3 +47,39 @@ test "split lines and language detection" {
     assert language_for("src/app.py") == "python"
     assert language_for("README") == "plain"
 }
+
+test "duplicate line copies content and moves cursor" {
+    let text = "alpha\nbeta\ngamma"
+    let (out, at) = duplicate_line(text, 7u64) // cursor inside "beta"
+    assert out == "alpha\nbeta\nbeta\ngamma"
+    assert at > 7u64
+}
+
+test "delete line removes the line and keeps the rest" {
+    let text = "alpha\nbeta\ngamma"
+    let (out, _) = delete_line(text, 7u64)
+    assert out == "alpha\ngamma"
+}
+
+test "move line down swaps with the next line" {
+    let text = "alpha\nbeta\ngamma"
+    let (out, at) = move_line(text, 2u64, false)
+    assert out == "beta\nalpha\ngamma"
+    assert at > 5u64
+}
+
+test "move line up swaps with the previous line" {
+    let text = "alpha\nbeta\ngamma"
+    let (out, _) = move_line(text, 7u64, true)
+    assert out == "beta\nalpha\ngamma"
+}
+
+test "move line at boundaries is a no-op" {
+    let text = "alpha\nbeta"
+    let (up_out, up_at) = move_line(text, 2u64, true)
+    assert up_out == text
+    assert up_at == 2u64
+    let (down_out, down_at) = move_line(text, 8u64, false)
+    assert down_out == text
+    assert down_at == 8u64
+}

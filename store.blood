@@ -34,9 +34,9 @@ fn random_hex(bytes: Vec<u8>) -> str {
     out
 }
 
-/// Generates a fresh 48-bit pair token in grouped `SANG-XXXX-XXXX-XXXX` form. The OS entropy
-/// source makes the token unguessable; the old deterministic derivation is only a fallback for
-/// hosts without entropy.
+/// Generates a fresh 48-bit pair token in grouped `SANG-XXXX-XXXX-XXXX` form. 
+/// Returns an empty string when OS entropy cannot supply random bytes, so that
+/// `ensure_workspace` leaves the workspace without a weak pair code (fail closed).
 pub fn new_pair_code() -> str needs { std.sys.Random } {
     let got: Option<Vec<u8>> = try { Option.Some(std.sys.Random.bytes(6u64)?) } catch { _ => Option.None }
     match got {
@@ -54,7 +54,7 @@ pub fn new_pair_code() -> str needs { std.sys.Random } {
             }
             derive_pair_code("entropy-short")
         },
-        .None => derive_pair_code("entropy-unavailable"),
+        .None => "",
     }
 }
 
@@ -173,8 +173,10 @@ pub fn save_workspace(data: WorkspaceData) -> bool needs { std.sys.Fs } {
     let body = std.json.encode_pretty(data)
     try {
         std.sys.Fs.make_dir_all(WORKSPACE_DIR)?
-        std.sys.Fs.write_atomic(WORKSPACE_BACKUP, body)?
+        // Write the new workspace to the primary file FIRST.
         std.sys.Fs.write_atomic(WORKSPACE_FILE, body)?
+        // Then mirror it as a backup so a crash can recover from this exact state.
+        std.sys.Fs.write_atomic(WORKSPACE_BACKUP, body)?
         true
     } catch {
         _ => false

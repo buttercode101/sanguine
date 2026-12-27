@@ -91,7 +91,19 @@ pub fn query_value(query: str, key: str) -> str {
 
 fn token_matches(token: str, expected: str) -> bool {
     let t = token.trim().upper()
-    t.len() > 0 && t == expected
+    // Length check first — unequal lengths can never match.
+    if t.len() != expected.len() { return false }
+    if t.len() == 0 { return false }
+    // Constant-time comparison: always scans every byte; XOR each pair, then OR all diffs.
+    let diff = 0u8
+    let tbytes: [u8] = t
+    let ebytes: [u8] = expected
+    let i = 0u64
+    while i < tbytes.len() {
+        diff = diff | (tbytes[i] ^ ebytes[i])
+        i += 1u64
+    }
+    diff == 0u8
 }
 
 fn harden(move r: http.Response) -> http.Response {
@@ -100,6 +112,7 @@ fn harden(move r: http.Response) -> http.Response {
         .with_header("Referrer-Policy", "no-referrer")
         .with_header("X-Frame-Options", "DENY")
         .with_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+        .with_header("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
 }
 
 /// Pair-gated JSON response helpers used by the machine-readable /api endpoints.
@@ -145,7 +158,10 @@ layer RelayApp: http.App needs { std.sys.Fs } {
         let token = if header_token.len() > 0 { header_token } else { query_token }
         let data = load_workspace()
         let expected = workspace_pair_code(data)
-        let authed = token_matches(token, expected)
+        // Fail closed: without a strong stored pair token the deterministic fallback
+        // must never grant access, even if the visitor submits the derived value.
+        let strong = is_strong_pair_code(data.pair_code)
+        let authed = strong && token_matches(token, expected)
         match req.route_id {
             0u32 => {
                 if !authed {
@@ -193,9 +209,20 @@ layer RelayApp: http.App needs { std.sys.Fs } {
                 if !authed {
                     return harden(unauthorized_json())
                 }
-                // Parse the JSON body into a WritePayload.
+                // Request body size limit (Finding 5).
                 let body_bytes: [u8] = req.body_bytes()
+                if body_bytes.len() > 65536u64 {
+                    return harden(http.Response.text(413u16, "{\"error\":\"request too large\",\"limit\":65536}").with_content_type("application/json; charset=utf-8"))
+                }
+                // Parse the JSON body into a WritePayload.
                 let payload = try { std.json.decode_bytes<WritePayload>(body_bytes)? } catch { _ => return harden(http.Response.text(400u16, "{\"error\":\"bad json\"}").with_content_type("application/json; charset=utf-8")) }
+                // Input validation (Finding 5).
+                if payload.text.len() > MAX_NOTE_BYTES {
+                    return harden(http.Response.text(413u16, "{\"error\":\"note text too large\",\"limit\":65536}").with_content_type("application/json; charset=utf-8"))
+                }
+                if data.notes.len() >= MAX_NOTES {
+                    return harden(http.Response.text(429u16, "{\"error\":\"note limit reached\"}").with_content_type("application/json; charset=utf-8"))
+                }
                 // Compute next note id (max id + 1).
                 let notes = data.notes.clone()
                 let next_id = 1u64

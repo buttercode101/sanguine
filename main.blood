@@ -46,7 +46,8 @@ fn print_version() needs { std.sys.Stdio } {
     let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
 }
 
-fn run_relay(port: u16) -> u8 needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process } {
+fn run_relay(port: u16) -> u8 needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Random } {
+    let _ = ensure_workspace()
     let listener = try { http.listen_on(http.ANY_ADDR, port)? } catch { _ => return 2u8 }
     defer { std.sys.Net.close(move listener) ?? () }
     let signals = try { std.sys.Signals.open([.Int, .Term])? } catch { _ => return 3u8 }
@@ -73,24 +74,24 @@ fn run_tui() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Ran
     if status == 0 { 0u8 } else { 1u8 }
 }
 
-fn run_snapshot() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let data = load_workspace()
+fn run_snapshot() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    let data = ensure_workspace()
     let body = std.json.encode_pretty(data)
     let ok = try { std.sys.Stdio.write_out(body)?; true } catch { _ => false }
     if ok { 0u8 } else { 1u8 }
 }
 
-fn run_pair() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let data = load_workspace()
+fn run_pair() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    let data = ensure_workspace()
     let code = workspace_pair_code(data)
     let line = "$code\n"
     let ok = try { std.sys.Stdio.write_out(line)?; true } catch { _ => false }
     if ok { 0u8 } else { 1u8 }
 }
 
-fn run_doctor() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+fn run_doctor() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Random } {
     let problems: Vec<str> = Vec.new()
-    let loaded = load_workspace()
+    let loaded = ensure_workspace()
     if !is_strong_pair_code(loaded.pair_code) {
         problems.push("pair code weak or missing (restart Sanguine to regenerate it)")
     }

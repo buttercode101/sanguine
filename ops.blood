@@ -184,7 +184,7 @@ fn push_int(mut out: str, value: u64) {
 }
 
 fn relay_style(mut out: str) {
-    std.text.push(mut out, "<style>:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;background:#070a10;color:#e8edf5;font:15px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}header{padding:22px 28px;background:#0e1422;border-bottom:1px solid #24304a;display:flex;gap:16px;align-items:center;flex-wrap:wrap}h1{margin:0;font-size:20px;letter-spacing:.1em;color:#ff5d6c}.live{color:#7ee787;border:1px solid #2e5b3f;background:#0d2416;border-radius:999px;padding:2px 10px;font-size:12px}.pair{margin-left:auto;color:#ffd166;border:1px solid #4b3d1f;border-radius:8px;padding:4px 10px}main{max-width:1000px;margin:0 auto;padding:22px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}.card{background:#0e1422;border:1px solid #24304a;border-radius:14px;padding:16px 18px;margin:14px 0}.stat strong{display:block;font-size:24px;color:#8ab4ff}.stat span{color:#8d99af;font-size:12px;text-transform:uppercase;letter-spacing:.08em}.row{display:flex;gap:8px;align-items:baseline;padding:4px 0}.tag{color:#ffd166}.done{color:#6b768a;text-decoration:line-through}.note{color:#e8edf5}.muted{color:#8d99af}.badge{font-size:11px;border-radius:5px;padding:1px 6px;background:#1a2438;color:#8ab4ff}pre{margin:0;background:#080c14;border:1px solid #1d2940;border-radius:10px;padding:14px;overflow:auto;max-height:440px;white-space:pre;color:#cfd9e8}code{color:#8ab4ff}a{color:#8ab4ff;text-decoration:none}input{background:#080c14;border:1px solid #2a3854;color:#e8edf5;border-radius:8px;padding:10px 12px;font:inherit}button{background:#ff5d6c;color:#12060a;border:0;border-radius:8px;padding:10px 16px;font:inherit;font-weight:700;cursor:pointer}.error{color:#ff7b86}.rowline{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}.filelist{columns:2;column-gap:28px}.filelist div{break-inside:avoid;color:#b7c4d8}footer{color:#73809a;padding:22px 28px;text-align:center}</style>")
+    std.text.push(mut out, "<style>:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;background:#070a10;color:#e8edf5;font:15px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}header{padding:22px 28px;background:#0e1422;border-bottom:1px solid #24304a;display:flex;gap:16px;align-items:center;flex-wrap:wrap}h1{margin:0;font-size:20px;letter-spacing:.1em;color:#ff5d6c}.live{color:#7ee787;border:1px solid #2e5b3f;background:#0d2416;border-radius:999px;padding:2px 10px;font-size:12px}.pair{margin-left:auto;color:#ffd166;border:1px solid #4b3d1f;border-radius:8px;padding:4px 10px}main{max-width:1000px;margin:0 auto;padding:22px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}.card{background:#0e1422;border:1px solid #24304a;border-radius:14px;padding:16px 18px;margin:14px 0}.stat strong{display:block;font-size:24px;color:#8ab4ff}.stat span{color:#8d99af;font-size:12px;text-transform:uppercase;letter-spacing:.08em}.row{display:flex;gap:8px;align-items:baseline;padding:4px 0}.tag{color:#ffd166}.done{color:#6b768a;text-decoration:line-through}.note{color:#e8edf5}.muted{color:#8d99af}.badge{font-size:11px;border-radius:5px;padding:1px 6px;background:#1a2438;color:#8ab4ff}pre{margin:0;background:#080c14;border:1px solid #1d2940;border-radius:10px;padding:14px;overflow:auto;max-height:440px;white-space:pre;color:#cfd9e8}code{color:#8ab4ff}a{color:#8ab4ff;text-decoration:none}input{background:#080c14;border:1px solid #2a3854;color:#e8edf5;border-radius:8px;padding:10px 12px;font:inherit}button{background:#ff5d6c;color:#12060a;border:0;border-radius:8px;padding:10px 16px;font:inherit;font-weight:700;cursor:pointer}.error{color:#ff7b86}.rowline{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}.filelist{columns:2;column-gap:28px}.filelist div{break-inside:avoid;color:#b7c4d8}footer{color:#73809a;padding:22px 28px;text-align:center}.workspace-list{display:flex;flex-direction:column;gap:4px}.workspace-item{padding:6px 10px;border-radius:8px;background:#080c14;border:1px solid #1d2940;font-size:13px;display:flex;justify-content:space-between}.workspace-item .dir{color:#ff5d6c;font-weight:700}.workspace-item .file{color:#8ab4ff}.header-links{display:flex;gap:14px;margin-left:14px}.header-links a{font-size:13px}</style>")
 }
 
 fn relay_head(mut out: str, title: str) {
@@ -349,6 +349,9 @@ pub fn shell_quote(s: str) -> str {
 }
 
 pub const RELAY_PID_FILE: str = ".sanguine/relay.pid"
+/// Records the relay process's kernel start time, so PID-reuse can never trick Sanguine
+/// into killing an unrelated process that happened to recycle a stale relay PID.
+pub const RELAY_START_FILE: str = ".sanguine/relay.start"
 
 /// Reads a previously recorded relay PID, if the file holds one.
 pub fn read_relay_pid() -> Option<u64> needs { std.sys.Fs } {
@@ -384,21 +387,77 @@ pub fn start_relay(port: u16) -> (bool, u64, str) needs { std.sys.Fs, std.sys.Pr
         let _ = run_shell("rm -f .sanguine/relay.pid", ".")
         return (false, 0u64, "Relay exited immediately (port ${port} may be busy).".clone())
     }
+    // Record kernel start time so a recycled PID can never be mistaken for our relay.
+    let _ = record_relay_identity(pid)
     (true, pid, "Relay listening on http://127.0.0.1:${port} (pair-gated).".clone())
 }
 
-/// Stops a relay child by PID, waits briefly for exit, escalates if needed, and clears the PID file.
-pub fn stop_relay(pid: u64) -> bool needs { std.sys.Process } {
-    if pid == 0 { return false }
-    let script = "kill $pid 2>/dev/null || true; i=0; while kill -0 $pid 2>/dev/null && [ $$i -lt 40 ]; do sleep 0.05; i=$$((i+1)); done; kill -9 $pid 2>/dev/null || true; rm -f .sanguine/relay.pid"
-    let r = run_shell(script, ".")
-    r.ok
+/// Returns the kernel start time from /proc/<pid>/stat, field 22. 0 when unknown.
+pub fn proc_start_time(pid: u64) -> u64 needs { std.sys.Fs } {
+    if pid == 0 { return 0u64 }
+    let raw = try { std.sys.Fs.read_text("/proc/${pid}/stat")? } catch { _ => return 0u64 }
+    let bs: [u8] = raw
+    let n = bs.len()
+    let i = 0u64
+    let last_close = 0u64
+    while i < n {
+        if bs[i] == ')' { last_close = i }
+        i += 1u64
+    }
+    if last_close == 0u64 || last_close + 2u64 >= n { return 0u64 }
+    let after = raw[(last_close + 2u64)..]
+    let t = after.trim()
+    let m = t.len()
+    let j = 0u64
+    let last_space = m
+    while j < m {
+        if t.byte(j) == ' ' { last_space = j }
+        j += 1u64
+    }
+    if last_space >= m { return 0u64 }
+    let val = t[(last_space + 1u64)..].clone()
+    let parsed = parse_task_id(val)
+    parsed ?? 0u64
 }
 
-/// Clears a stale relay PID file left by a dead process.
+/// Records the relay's process identity (start time) next to its PID.
+pub fn record_relay_identity(pid: u64) -> bool needs { std.sys.Fs } {
+    let start = proc_start_time(pid)
+    try {
+        std.sys.Fs.write_atomic(RELAY_START_FILE, "${start}")?
+        true
+    } catch { _ => false }
+}
+
+/// Whether the live process behind `pid` still matches the recorded identity.
+pub fn relay_identity_ok(pid: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if pid == 0 { return false }
+    if !process_alive(pid) { return false }
+    let recorded_raw = try { std.sys.Fs.read_text(RELAY_START_FILE)? } catch { _ => return false }
+    let recorded = parse_task_id(recorded_raw.trim()) ?? 0u64
+    if recorded == 0u64 { return false }
+    proc_start_time(pid) == recorded
+}
+
+/// Clears a stale relay PID file left by a dead process, verifying identity first.
 pub fn clear_stale_relay_pid() needs { std.sys.Fs, std.sys.Process } {
     let pid = read_relay_pid() ?? 0u64
-    if pid > 0 && !process_alive(pid) {
-        let _ = run_shell("rm -f .sanguine/relay.pid", ".")
+    if pid > 0 && !relay_identity_ok(pid) {
+        let _ = run_shell("rm -f .sanguine/relay.pid .sanguine/relay.start", ".")
     }
+}
+
+/// Stops a relay child by PID, verifies identity first, waits briefly for exit, escalates
+/// if needed, and clears the PID/start files.
+pub fn stop_relay(pid: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if pid == 0 { return false }
+    // Fail closed: if PID identity doesn't match the recorded relay start time, do NOT kill
+    // (the PID may have been recycled for an unrelated process).
+    if !relay_identity_ok(pid) {
+        let _ = run_shell("rm -f .sanguine/relay.pid .sanguine/relay.start", ".")
+        return false
+    }
+    let script = "kill $pid 2>/dev/null || true; i=0; while kill -0 $pid 2>/dev/null && [ $$i -lt 40 ]; do sleep 0.05; i=$$((i+1)); done; kill -9 $pid 2>/dev/null || true; rm -f .sanguine/relay.pid .sanguine/relay.start"
+    let r = run_shell(script, ".")
+    r.ok
 }

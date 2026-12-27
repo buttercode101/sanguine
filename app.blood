@@ -127,10 +127,13 @@ pub fn new_state() -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Rand
     let pwd = run_shell("pwd", ".")
     let cwd = if pwd.ok && pwd.output.trim().len() > 0 { pwd.output.trim().clone() } else { ".".clone() }
     let data = ensure_workspace()
-    let _ = save_command_catalog()  // Ensure command catalog is saved
+    let cmd_exists = std.sys.Fs.exists(COMMANDS_FILE) ?? false
+    if !cmd_exists {
+        let _ = save_command_catalog()  // Only create defaults when the catalog is missing
+    }
     let buffers = Vec.with_capacity<Buffer>(8)
     let active = 0u64
-    let open_count = if data.open_files.len() > 12u64 { 12u64 } else { data.open_files.len() }
+    let open_count = if data.open_files.len() > 32u64 { 32u64 } else { data.open_files.len() }
     for i in 0..open_count {
         let path = data.open_files[i].clone()
         if path.len() == 0 { continue }
@@ -157,13 +160,13 @@ pub fn new_state() -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Rand
     let pair = workspace_pair_code(data)
     clear_stale_relay_pid()
     let pid = read_relay_pid() ?? 0u64
-    let alive = process_alive(pid)
+    let alive = relay_identity_ok(pid)
     let mode: Mode = if buffers.len() > 0 { .Editor } else { .Terminal }
     let focus: Focus = if mode is .Editor { .Editor } else { .Command }
     let status = if buffers.len() > 0 {
-        "Restored your session. Tab focuses the command bar · Ctrl+P palette · F1 help.".clone()
+        "Sanguine workspace loaded. Tab focuses command bar · Ctrl+P for palette · F1 for help · Ctrl+1/2/3/4 to switch workspaces".clone()
     } else {
-        "Welcome to Sanguine. Type /help, open a file, or ask in plain language.".clone()
+        "Welcome to Sanguine. Type /help or /open <path> to get started. All features work offline and are 100% local."
     }
     let history_out = Vec.with_capacity<str>(data.history.len())
     for i in 0..data.history.len() {
@@ -188,7 +191,7 @@ pub fn new_state() -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Rand
         relay_port: 8787u16,
         relay_pid: if alive { pid } else { 0u64 },
         pair_code: pair,
-        status,
+        status: status,
         status_ok: true,
         show_help: false,
         palette_open: false,
@@ -286,7 +289,9 @@ fn save_active(mut s: AppState) needs { std.sys.Fs } {
         s.buffers[idx].saved_text = s.buffers[idx].text.clone()
         s.buffers[idx].dirty = false
         set_status(mut s, saved.message, true)
-        let _ = persist(s)
+        if !persist(s) {
+            set_status(mut s, "File saved, but session persistence failed.", false)
+        }
     } else {
         set_status(mut s, saved.message, false)
     }
@@ -487,6 +492,14 @@ fn add_note(mut s: AppState, text: str, task: bool) needs { std.sys.Fs } {
     let body = text.trim().clone()
     if body.len() == 0 {
         set_status(mut s, "Usage: /note <text> or /todo <text>", false)
+        return
+    }
+    if s.data.notes.len() >= MAX_NOTES {
+        set_status(mut s, "Note limit reached (MAX_NOTES). Archive completed notes first.", false)
+        return
+    }
+    if body.len() > MAX_NOTE_BYTES {
+        set_status(mut s, "Note text exceeds MAX_NOTE_BYTES.", false)
         return
     }
     let id = next_note_id(s.data.notes)
@@ -882,6 +895,30 @@ fn handle_editor_key(mut s: AppState, code: u32, mods: u8) -> tui.Action {
     if ctrl && code == terminal.KEY_DELETE {
         let next_text = remove_word_at(text, at)
         mutate_text(mut s, next_text, at)
+        return .Redraw
+    }
+    if code == 'd' && alt {
+        // Alt+D duplicate current line
+        let (dup_text, dup_at) = duplicate_line(text, at)
+        mutate_text(mut s, dup_text, dup_at)
+        return .Redraw
+    }
+    if code == terminal.KEY_UP && alt {
+        // Alt+Up move line up
+        let (mv_text, mv_at) = move_line(text, at, true)
+        mutate_text(mut s, mv_text, mv_at)
+        return .Redraw
+    }
+    if code == terminal.KEY_DOWN && alt {
+        // Alt+Down move line down
+        let (mv_text, mv_at) = move_line(text, at, false)
+        mutate_text(mut s, mv_text, mv_at)
+        return .Redraw
+    }
+    if code == 'k' && ctrl && (mods & terminal.MOD_SHIFT) != 0 {
+        // Ctrl+Shift+K delete current line
+        let (dl_text, dl_at) = delete_line(text, at)
+        mutate_text(mut s, dl_text, dl_at)
         return .Redraw
     }
     if code == terminal.KEY_ENTER || code == 10u32 {
@@ -1540,14 +1577,11 @@ fn draw_command_bar(s: AppState, mut v: tui.View<Msg>) {
     let text = s.input.text()
     let empty = text.len() == 0
     let shown = if empty { active_placeholder(s) } else { text }
+    let is_editor = s.mode is .Editor && s.focus is .Editor
+    let is_palette = s.palette_open
     v.row(tui.Box { width: .Fill, height: .fixed(1), background: th.raised, padding: .x(1), gap: 1, align: .Center }, { mut v =>
-        if s.mode is .Editor && s.focus is .Editor {
-            v.text("EDIT", tui.TextOptions { foreground: th.ok.foreground, bold: true })
-        } else if s.palette_open {
-            v.text("PAL", tui.TextOptions { foreground: th.warn.foreground, bold: true })
-        } else {
-            v.text("❯", tui.TextOptions { foreground: th.accent.foreground, bold: true })
-        }
+        let cmd_label = if is_editor { "EDIT" } else if is_palette { "PAL" } else { "❯" }
+        v.text(cmd_label, tui.TextOptions { foreground: th.ok.foreground, bold: true })
         let fg = if empty { th.quiet.foreground } else { th.text.foreground }
         v.text_untrusted(shown, tui.TextOptions { width: .Fill, height: .fixed(1), foreground: fg, background: th.raised })
     })
@@ -1558,12 +1592,12 @@ fn draw_status_bar(s: AppState, mut v: tui.View<Msg>) {
     let status_text = if s.status.len() > 0 { s.status } else { "Ready" }
     let status_fg = if s.status_ok { th.ok.foreground } else { th.danger.foreground }
     let focus_label = if s.focus is .Editor { "edit" } else { "bar" }
-    let relay_label = if s.relay_running { "relay :${s.relay_port}" } else { "relay off" }
     let buffer_label = if s.buffers.len() > 0 { "buf ${s.active + 1u64}/${s.buffers.len()}" } else { "no buf" }
+    let relay_label = if s.relay_running { "relay :${s.relay_port}" } else { "relay off" }
     let right = "${mode_name(s.mode)} · $focus_label · $buffer_label · ${s.pair_code} · $relay_label · F1"
     v.row(tui.Box { width: .Fill, height: .fixed(1), background: th.sunken, padding: .x(1), gap: 1, align: .Center }, { mut v =>
         v.text_untrusted(status_text, tui.TextOptions { width: .Fill, height: .fixed(1), foreground: status_fg, background: th.sunken })
-        v.text(right, tui.TextOptions { foreground: th.quiet.foreground, background: th.sunken })
+        v.text_untrusted(right, tui.TextOptions { foreground: th.quiet.foreground, background: th.sunken })
     })
 }
 

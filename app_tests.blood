@@ -31,7 +31,7 @@ fn sample_state() -> AppState {
         notes,
         active_file: "main.blood".clone(),
         theme_light: false,
-        pair_code: "SANG-4242".clone(),
+        pair_code: "SANG-ABCD-1234-EF01".clone(),
         open_files: Vec.new(),
         history: Vec.new(),
         version: WORKSPACE_VERSION,
@@ -54,7 +54,7 @@ fn sample_state() -> AppState {
         relay_running: false,
         relay_port: 8787u16,
         relay_pid: 0u64,
-        pair_code: "SANG-4242".clone(),
+        pair_code: "SANG-ABCD-1234-EF01".clone(),
         status: "Ready".clone(),
         status_ok: true,
         show_help: false,
@@ -84,7 +84,7 @@ test "editor workspace renders all main regions" {
     assert app.contains("namespace demo")
     assert app.contains("BOARD")
     assert app.contains("BUFFERS")
-    assert app.contains("SANG-4242")
+    assert app.contains("SANG-ABCD-1234-EF01")
     assert app.contains("relay off")
 }
 

@@ -27,6 +27,10 @@ pub enum IntentKind {
 pub const COMMANDS_FILE: str = ".sanguine/commands.json"
 pub const MAX_COMMANDS_BYTES: u64 = 65536u64
 
+/// Storage safety limits (Finding 5).
+pub const MAX_NOTES: u64 = 4096u64
+pub const MAX_NOTE_BYTES: u64 = 65536u64
+
 @derive(std.Json, Eq, Show)
 pub struct CommandEntry {
     pub label: str
@@ -40,11 +44,12 @@ pub struct CommandList {
 
 /// Default command catalog entries (used when no catalog file exists on disk).
 fn default_command_catalog() -> Vec<PaletteCommand> {
-    let out = Vec.with_capacity<PaletteCommand>(18)
+    let out = Vec.with_capacity<PaletteCommand>(30)
     out.push(PaletteCommand { label: "command: Open file…".clone(), query: "/open ".clone() })
     out.push(PaletteCommand { label: "command: New file…".clone(), query: "/new ".clone() })
     out.push(PaletteCommand { label: "command: Save buffer".clone(), query: "/save".clone() })
     out.push(PaletteCommand { label: "command: Close buffer".clone(), query: "/close".clone() })
+    out.push(PaletteCommand { label: "command: Close buffer (discard)".clone(), query: "/close!".clone() })
     out.push(PaletteCommand { label: "command: Add note…".clone(), query: "/note ".clone() })
     out.push(PaletteCommand { label: "command: Add task…".clone(), query: "/todo ".clone() })
     out.push(PaletteCommand { label: "command: Toggle theme".clone(), query: "/theme".clone() })
@@ -59,6 +64,16 @@ fn default_command_catalog() -> Vec<PaletteCommand> {
     out.push(PaletteCommand { label: "command: Run tests".clone(), query: "run tests".clone() })
     out.push(PaletteCommand { label: "command: Show files".clone(), query: "show files".clone() })
     out.push(PaletteCommand { label: "command: Show git status".clone(), query: "git status".clone() })
+    out.push(PaletteCommand { label: "command: Disk space".clone(), query: "disk space".clone() })
+    out.push(PaletteCommand { label: "command: Show processes".clone(), query: "show processes".clone() })
+    out.push(PaletteCommand { label: "command: Current time".clone(), query: "date".clone() })
+    out.push(PaletteCommand { label: "command: Memory usage".clone(), query: "memory".clone() })
+    out.push(PaletteCommand { label: "command: System uptime".clone(), query: "uptime".clone() })
+    out.push(PaletteCommand { label: "command: Hostname".clone(), query: "hostname".clone() })
+    out.push(PaletteCommand { label: "command: Help reference".clone(), query: "/help".clone() })
+    out.push(PaletteCommand { label: "command: Show pair code".clone(), query: "/pair".clone() })
+    out.push(PaletteCommand { label: "command: Doctor / health".clone(), query: "doctor".clone() })
+    out.push(PaletteCommand { label: "command: Snapshot".clone(), query: "snapshot".clone() })
     out
 }
 
@@ -192,6 +207,18 @@ fn starts_as_shell(s: str) -> bool {
         || first == "clang" || first == "uname" || first == "whoami" || first == "date"
         || first == "df" || first == "ps" || first == "env" || first == "wc"
         || first == "head" || first == "tail" || first == "touch" || first == "mkdir"
+        || first == "sed" || first == "awk" || first == "diff" || first == "chmod"
+        || first == "mv" || first == "cp" || first == "rm" || first == "ln"
+        || first == "tar" || first == "gzip" || first == "zip" || first == "unzip"
+        || first == "ssh" || first == "scp" || first == "ping" || first == "dig"
+        || first == "netstat" || first == "ss" || first == "lsof" || first == "top"
+        || first == "free" || first == "uptime" || first == "hostname" || first == "id"
+        || first == "which" || first == "whereis" || first == "man" || first == "less"
+        || first == "more" || first == "sort" || first == "uniq" || first == "cut"
+        || first == "tr" || first == "xargs" || first == "tee" || first == "realpath"
+        || first == "basename" || first == "dirname" || first == "stat" || first == "du"
+        || first == "open" || first == "code" || first == "vim" || first == "vi"
+        || first == "nano" || first == "emacs" || first == "jq" || first == "yq"
 }
 
 /// Plans one command-bar entry. Resolution order is intentional: explicit slash commands win,
@@ -329,6 +356,137 @@ pub fn plan(raw: str) -> Intent {
     if s == "open relay" || s == "share my workspace" || s == "go to relay" {
         return make(.Mode, "relay", "Open relay")
     }
+    // Workspace navigation aliases
+    if s == "open workspace" || s == "go to workspace" || s == "show workspace" {
+        return make(.Mode, "editor", "Open workspace")
+    }
+    if s == "list files" || s == "file list" || s == "directory listing" || s == "show directory" {
+        return make(.Run, "ls -la", "List files")
+    }
+    if s == "what is here" || s == "what's here" || s == "show directory" || s == "directory contents" {
+        return make(.Run, "ls -la", "List directory contents")
+    }
+    if s == "current directory" || s == "where am i" || s == "show current directory" || s == "print working directory" {
+        return make(.Run, "pwd", "Current directory")
+    }
+    // Git aliases
+    if s == "git status" || s == "show git status" || s == "what changed" || s == "git diff" || s == "git log" || s == "git branch" {
+        return make(.Run, "git status", "Git status")
+    }
+    if s == "git log" || s == "show git log" || s == "recent commits" {
+        return make(.Run, "git log --oneline -20", "Git log")
+    }
+    // System info aliases
+    if s == "date" || s == "what time is it" || s == "current time" || s == "show date" || s == "today" {
+        return make(.Run, "date", "Current time")
+    }
+    if s == "disk space" || s == "how much disk" || s == "disk usage" || s == "show disk space" || s == "storage" {
+        return make(.Run, "df -h .", "Disk usage")
+    }
+    if s == "processes" || s == "show processes" || s == "running processes" || s == "list processes" {
+        return make(.Run, "ps aux | head -30", "Running processes")
+    }
+    if s == "memory" || s == "ram usage" || s == "show memory" || s == "free memory" {
+        return make(.Run, "free -h", "Memory usage")
+    }
+    if s == "uptime" || s == "system uptime" || s == "show uptime" {
+        return make(.Run, "uptime", "System uptime")
+    }
+    if s == "hostname" || s == "show hostname" {
+        return make(.Run, "hostname", "Hostname")
+    }
+    if s == "show processes" || s == "list processes" || s == "process list" {
+        return make(.Run, "ps aux | head -30", "Running processes")
+    }
+    // Editor aliases
+    if s == "open editor" || s == "go to editor" || s == "open code" || s == "start editing" || s == "edit mode" {
+        return make(.Mode, "editor", "Open editor")
+    }
+    // Notes aliases
+    if s == "open notes" || s == "show notes" || s == "go to notes" || s == "capture note" || s == "take note" {
+        return make(.Mode, "notes", "Open notes")
+    }
+    // Terminal aliases
+    if s == "open terminal" || s == "go to terminal" || s == "open shell" || s == "start terminal" || s == "shell mode" {
+        return make(.Mode, "terminal", "Open terminal")
+    }
+    // Relay aliases
+    if s == "open relay" || s == "share my workspace" || s == "go to relay" || s == "start relay" || s == "share workspace" {
+        return make(.Mode, "relay", "Open relay")
+    }
+    // Save aliases
+    if s == "save" || s == "save file" || s == "write file" || s == "save buffer" {
+        return make(.Save, "", "Save file")
+    }
+    // Close aliases
+    if s == "/close" || s == "close file" || s == "close buffer" || s == "close editor" || s == "discard changes" {
+        return make(.Close, "", "Close active buffer")
+    }
+    // Theme aliases
+    if s == "/theme" || s == "toggle theme" || s == "switch theme" || s == "dark mode" || s == "light mode" || s == "theme dark" || s == "theme light" {
+        return make(.Theme, "", "Toggle theme")
+    }
+    // Clear aliases
+    if s == "/clear" || s == "clear" || s == "clear terminal" || s == "wipe log" {
+        return make(.Clear, "", "Clear terminal log")
+    }
+    // Find aliases
+    if s == "/find " || s.starts_with("/find ") {
+        return make(.Find, after_prefix(s, "/find "), "Find in file")
+    }
+    if s == "find" || s == "search" || s == "search text" || s == "search in file" {
+        return make(.Find, "", "Find in file")
+    }
+    // Goto aliases
+    if s == "/goto " || s.starts_with("/goto ") {
+        return make(.Goto, after_prefix(s, "/goto "), "Go to line")
+    }
+    if s == "goto" || s == "go to line" || s == "jump to line" || s == "line number" {
+        return make(.Goto, "", "Go to line")
+    }
+    // Note aliases
+    if s == "/note " || s.starts_with("/note ") || s.starts_with("/remember ") {
+        return make(.Note, after_prefix(s, "/note "), "Capture note")
+    }
+    if s == "note" || s == "remember" || s == "capture note" || s == "add note" || s == "make note" {
+        return make(.Note, "", "Capture note")
+    }
+    // Task aliases
+    if s == "/todo " || s.starts_with("/todo ") || s.starts_with("/task ") {
+        return make(.Task, after_prefix(s, "/todo "), "Add task")
+    }
+    if s == "todo" || s == "task" || s == "add task" || s == "make task" || s == "new task" {
+        return make(.Task, "", "Add task")
+    }
+    // Done aliases
+    if s == "/done " || s.starts_with("/done ") {
+        return make(.Done, after_prefix(s, "/done "), "Complete task")
+    }
+    if s == "done" || s == "complete task" || s == "toggle task" || s == "mark done" {
+        return make(.Done, "", "Complete task")
+    }
+    // Palette aliases
+    if s == "/palette" || s == "/files" || s == "/commands" || s == "palette" || s == "command palette" || s == "fuzzy find" || s == "quick open" {
+        return make(.Palette, "", "Open command palette")
+    }
+    // Share aliases
+    if s == "/share" || s == "share" || s == "share workspace" || s == "start relay server" || s == "stop relay" {
+        return make(.Share, "", "Toggle remote relay")
+    }
+    // Pair aliases
+    if s == "/pair" || s == "/pair " || s.starts_with("/pair ") {
+        return make(.Pair, after_prefix(s, "/pair "), "Pair remote client")
+    }
+    if s == "pair code" || s == "show pair code" || s == "workspace pair code" {
+        return make(.Pair, "", "Show pair code")
+    }
+    // Help aliases
+    if s == "/help" || s == "help" || s == "?" || s == "show help" || s == "commands" || s == "keyboard shortcuts" || s == "what can i do" {
+        return make(.Help, "", "Command help")
+    }
+    if s == "usage" || s == "usage information" || s == "manual" || s == "reference" {
+        return make(.Help, "", "Command reference")
+    }
     if starts_as_shell(s) {
         return make(.Run, s, "Run shell command")
     }
@@ -342,22 +500,91 @@ pub fn answer(question: str) -> str {
     if q.len() == 0 {
         return "Ask me to run something, open a file, remember a note, or add a task."
     }
-    if q.contains("who") || q.contains("what are you") {
-        return "I am Sanguine: a local terminal, editor, notes board, and relay in one workspace."
+    // Identity
+    if q.contains("who") || q.contains("what are you") || q.contains("what is sanguine") {
+        return "I am Sanguine: a local terminal, editor, notes board, and relay in one keyboard-driven workspace. Everything runs locally; no cloud service is contacted."
     }
-    if q.contains("share") || q.contains("remote") || q.contains("pair") {
-        return "Run /share to start the relay. It serves a live browser dashboard and a JSON snapshot from this machine."
+    // Share / relay
+    if q.contains("share") || q.contains("remote") || q.contains("pair") || q.contains("relay") {
+        return "Run /share to start the HTTP relay. It serves a pair-code-gated live dashboard and JSON snapshot from this machine on trusted LANs."
     }
-    if q.contains("note") || q.contains("remember") {
-        return "Use /note <text> to capture a note, or /todo <text> to add a task."
+    // Notes / tasks
+    if q.contains("note") || q.contains("remember") || q.contains("capture") {
+        return "Use /note <text> to capture a note, /todo <text> to add a task, /done <id> to toggle completion, or Ctrl+3 for the notes board."
     }
+    // Testing
     if q.contains("test") {
-        return "Use /term blood test or simply type 'run tests'."
+        return "Type 'run tests' or run /term blood test to execute the full test suite."
     }
-    if q.contains("help") || q.contains("how") {
-        return "Try: show files, run tests, /open README.md, /todo ship it, /share, /mode notes."
+    // Help / how-to
+    if q.contains("help") || q.contains("how") || q.contains("how do") || q.contains("what can") || q.contains("commands") {
+        return "Try: show files, run tests, git status, date, disk space, processes, /open <path>, /todo ship it, /share, /mode notes, /help."
     }
-    "I only plan local actions. Try 'show files', 'run tests', /open <path>, /note <text>, or /help."
+    // Files / listing
+    if q.contains("file") || q.contains("files") || q.contains("directory") || q.contains("folder") || q.contains("ls ") {
+        return "Type 'show files' or 'ls -la' to list the workspace directory. Use /open <path> to edit a file."
+    }
+    // Git
+    if q.contains("git") || q.contains("commit") || q.contains("diff") || q.contains("branch") {
+        return "Type 'git status' or 'git log' to run git commands in the workspace directory."
+    }
+    // Time / date
+    if q.contains("time") || q.contains("date") || q.contains("today") || q.contains("clock") {
+        return "Type 'date' to show the current date and time."
+    }
+    // Disk / storage
+    if q.contains("disk") || q.contains("storage") || q.contains("space") || q.contains("df") {
+        return "Type 'disk space' or 'df -h .' to show disk usage for the workspace directory."
+    }
+    // Processes
+    if q.contains("process") || q.contains("ps ") || q.contains("running") {
+        return "Type 'show processes' to list running processes."
+    }
+    // Memory
+    if q.contains("memory") || q.contains("ram") || q.contains("free") {
+        return "Type 'memory' or 'free -h' to show memory usage."
+    }
+    // System info
+    if q.contains("hostname") || q.contains("uptime") || q.contains("system") {
+        return "Type 'uptime', 'hostname', or 'whoami' for system information."
+    }
+    // Editor
+    if q.contains("edit") || q.contains("editor") || q.contains("code ") || q.contains("open file") {
+        return "Use /open <path> to open a file, /new <path> to create one, Ctrl+1 for the editor workspace."
+    }
+    // Terminal
+    if q.contains("terminal") || q.contains("shell") || q.contains("command line") {
+        return "Use /term <command> or !<command> to run a shell command, Ctrl+2 for the terminal workspace."
+    }
+    // Notes board
+    if q.contains("notes") || q.contains("tasks") || q.contains("todo") || q.contains("board") {
+        return "Use /note <text> for notes, /todo <text> for tasks, /done <id> to toggle, Ctrl+3 for the notes board."
+    }
+    // Relay
+    if q.contains("relay") || q.contains("share") || q.contains("dashboard") {
+        return "Run /share to start the pair-code-gated relay dashboard accessible from the LAN."
+    }
+    // Theme
+    if q.contains("theme") || q.contains("dark") || q.contains("light") || q.contains("color") {
+        return "Use /theme to toggle between dark and light themes."
+    }
+    // Palette
+    if q.contains("palette") || q.contains("fuzzy") || q.contains("quick open") || q.contains("search file") {
+        return "Press Ctrl+P or F2 to open the fuzzy command palette for files and commands."
+    }
+    // Save
+    if q.contains("save") || q.contains("write") {
+        return "Press Ctrl+S or type /save to save the active editor buffer."
+    }
+    // Undo / redo
+    if q.contains("undo") || q.contains("redo") {
+        return "Press Ctrl+Z to undo and Ctrl+Y to redo in the editor."
+    }
+    // Find / goto
+    if q.contains("find") || q.contains("search") || q.contains("goto") || q.contains("jump") || q.contains("line") {
+        return "Use /find <text> to search in a file and /goto <line> to jump to a line."
+    }
+    "I only plan local actions. Try 'show files', 'run tests', /open <path>, /note <text>, /todo <text>, /share, /help, or /theme."
 }
 
 /// Parses a task selector such as "2" or "#2" into a 1-based id.
@@ -454,7 +681,7 @@ pub fn derive_pair_code(seed: str) -> str {
 }
 
 pub fn help_lines() -> Vec<str> {
-    let out = Vec.with_capacity<str>(20)
+    let out = Vec.with_capacity<str>(40)
     out.push("/help                       show this reference")
     out.push("/term <cmd>  or  !<cmd>     run a shell command (120s timeout)")
     out.push("/open <path>  /new <path>   open or create a file in a buffer")
@@ -470,10 +697,16 @@ pub fn help_lines() -> Vec<str> {
     out.push("/pair <code>                verify the workspace pair code")
     out.push("/theme  /clear              toggle theme / clear terminal log")
     out.push("")
-    out.push("Editor: Tab/Esc focus bar · Ctrl+S save · Ctrl+Z/Ctrl+Y undo/redo")
+    out.push("Editor basics: Tab/Esc focus bar · Ctrl+S save · Ctrl+Z/Ctrl+Y undo/redo")
     out.push("        Ctrl+Left/Right word move · Ctrl+Backspace delete word")
+    out.push("        Ctrl+Home/End line start/end · PageUp/PageDown scroll")
     out.push("Buffers: Alt+Left/Right or Ctrl+PageUp/PageDown switch · Alt+W close")
+    out.push("Navigation: F1 help · F2/Ctrl+P palette · F3 repeat find · Up/Down command history")
     out.push("Natural language: show files | run tests | git status | open notes | where am i")
+    out.push("System queries: date | disk space | show processes | memory | uptime | hostname")
+    out.push("")
+    out.push("Everything is offline and local: editor, terminal, notes, tasks, palette, theme,")
+    out.push("relay dashboard, pair-code gating, and workspace persistence all run in this machine.")
     out
 }
 

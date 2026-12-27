@@ -263,5 +263,90 @@ pub fn language_for(path: str) -> str {
     if lower.ends_with(".c") || lower.ends_with(".h") || lower.ends_with(".cpp") || lower.ends_with(".hpp") { return "c" }
     if lower.ends_with(".sql") { return "sql" }
     if lower.ends_with(".toml") || lower.ends_with(".yaml") || lower.ends_with(".yml") || lower.ends_with(".ini") { return "config" }
+    if lower.ends_with(".go") { return "go" }
+    if lower.ends_with(".java") { return "java" }
+    if lower.ends_with(".rb") { return "ruby" }
+    if lower.ends_with(".html") || lower.ends_with(".htm") { return "html" }
+    if lower.ends_with(".css") { return "css" }
+    if lower.ends_with(".xml") { return "xml" }
+    if lower.ends_with(".csv") || lower.ends_with(".tsv") { return "plain" }
+    if lower.ends_with(".mdx") { return "generic" }
+    if lower.ends_with(".lua") { return "lua" }
+    if lower.ends_with(".php") { return "php" }
+    if lower.ends_with(".swift") { return "swift" }
+    if lower.ends_with(".kt") || lower.ends_with(".kts") { return "kotlin" }
+    if lower.ends_with(".cs") { return "csharp" }
     "plain"
+}
+
+/// Duplicates the line containing `at`; returns the new cursor position.
+pub fn duplicate_line(text: str, at: u64) -> (str, u64) {
+    let line = cursor_line(text, at)
+    let (start, end) = line_bounds(text, line)
+    let content = text[start..end].clone()
+    let insertion = concat("\n", content)
+    let insert_at = end
+    let new_text = insert_text(text, insert_at, insertion)
+    let new_cursor = insert_at + insertion.len()
+    (new_text, new_cursor)
+}
+
+/// Deletes the entire line containing `at`; returns new text and cursor.
+pub fn delete_line(text: str, at: u64) -> (str, u64) {
+    let line = cursor_line(text, at)
+    let (start, end) = line_bounds(text, line)
+    let total_lines = line_count(text)
+    let out = std.text.with_capacity(text.len())
+    if end < text.len() {
+        // There is a newline after this line; remove the line including the trailing newline.
+        std.text.push(mut out, text[0..start])
+        std.text.push(mut out, text[end + 1u64..])
+    } else if start > 0u64 {
+        // Last line; remove preceding newline plus the line.
+        std.text.push(mut out, text[0..start - 1u64])
+    } else {
+        // Only line; leave empty text.
+    }
+    let new_cursor = if start <= out.len() { start } else { out.len() }
+    let _ = total_lines
+    (out, new_cursor)
+}
+
+/// Moves the current line up or down by one; returns the new cursor offset.
+pub fn move_line(text: str, at: u64, up: bool) -> (str, u64) {
+    let line = cursor_line(text, at)
+    let total = line_count(text)
+    if up {
+        if line == 0u64 { return (text.clone(), at) }
+        let prev = line - 1u64
+        let (ps, pe) = line_bounds(text, prev)
+        let (cs, ce) = line_bounds(text, line)
+        let prev_text = text[ps..pe].clone()
+        let cur_text = text[cs..ce].clone()
+        let out = std.text.with_capacity(text.len())
+        std.text.push(mut out, text[0..ps])
+        std.text.push(mut out, cur_text)
+        std.text.push(mut out, "\n")
+        std.text.push(mut out, prev_text)
+        if ce < text.len() { std.text.push(mut out, text[ce..]) }
+        // Cursor keeps its column: new_at = at - (prev_line_len + 1).
+        let delta = prev_text.len() + 1u64
+        let new_at = if at > delta { at - delta } else { ps }
+        (out, new_at)
+    } else {
+        if line + 1u64 >= total { return (text.clone(), at) }
+        let next = line + 1u64
+        let (cs, ce) = line_bounds(text, line)
+        let (ns, ne) = line_bounds(text, next)
+        let cur_text = text[cs..ce].clone()
+        let next_text = text[ns..ne].clone()
+        let out = std.text.with_capacity(text.len())
+        std.text.push(mut out, text[0..cs])
+        std.text.push(mut out, next_text)
+        std.text.push(mut out, "\n")
+        std.text.push(mut out, cur_text)
+        if ne < text.len() { std.text.push(mut out, text[ne..]) }
+        let new_at = at + next_text.len() + 1u64
+        (out, new_at)
+    }
 }
