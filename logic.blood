@@ -168,6 +168,7 @@ pub struct WorkspaceData {
     pub open_files: Vec<str> = Vec.new()
     pub history: Vec<str> = Vec.new()
     pub version: u32 = 2
+    pub revision: u32 = 0  // concurrency safety: increments on save, checked on load
 }
 
 /// Joins two display strings without relying on `+` (Blood strings are immutable buffers).

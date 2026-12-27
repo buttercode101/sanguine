@@ -396,28 +396,45 @@ pub fn start_relay(port: u16) -> (bool, u64, str) needs { std.sys.Fs, std.sys.Pr
 pub fn proc_start_time(pid: u64) -> u64 needs { std.sys.Fs } {
     if pid == 0 { return 0u64 }
     let raw = try { std.sys.Fs.read_text("/proc/${pid}/stat")? } catch { _ => return 0u64 }
-    let bs: [u8] = raw
-    let n = bs.len()
-    let i = 0u64
-    let last_close = 0u64
-    while i < n {
-        if bs[i] == ')' { last_close = i }
-        i += 1u64
+    // /proc/<pid>/stat fields (1-indexed): pid, comm, state, ppid, pgrp, session, tty_nr, tpgid,
+    // flags, minflt, cminflt, majflt, cmajflt, utime, stime, cutime, cstime, priority, nice,
+    // itrealvalue, starttime (22nd field), vsize, rss, ...
+    // The comm field may contain parentheses, so we need to find where the comm field ends
+    let close_paren = 0;
+    for i in 0..raw.len() {
+        let c = raw.byte(i);
+        if c == ')' {
+            close_paren = i;
+            break;
+        }
     }
-    if last_close == 0u64 || last_close + 2u64 >= n { return 0u64 }
-    let after = raw[(last_close + 2u64)..]
-    let t = after.trim()
-    let m = t.len()
-    let j = 0u64
-    let last_space = m
-    while j < m {
-        if t.byte(j) == ' ' { last_space = j }
-        j += 1u64
+    if close_paren == 0 || close_paren + 2 > raw.len() {
+        return 0u64;
     }
-    if last_space >= m { return 0u64 }
-    let val = t[(last_space + 1u64)..].clone()
-    let parsed = parse_task_id(val)
-    parsed ?? 0u64
+    let rest = raw[(close_paren + 2)..].clone();
+    let field_idx = 0u64;
+    let j = 0;
+    let f_start = 0;
+    let n = rest.len();
+    while j < n {
+        if rest.byte(j) == ' ' {
+            if field_idx == 20u64 {
+                // field 22 (starttime) is at f_start
+                let field_val = rest[f_start..j].trim();
+                let parsed = parse_task_id(field_val);
+                return parsed.unwrap_or(0u64);
+            }
+            field_idx += 1;
+        }
+        j += 1;
+    }
+    // Check the last field (field 22)
+    if field_idx == 20u64 {
+        let field_val = rest[f_start..].trim();
+        let parsed = parse_task_id(field_val);
+        return parsed.unwrap_or(0u64);
+    }
+    0u64
 }
 
 /// Records the relay's process identity (start time) next to its PID.

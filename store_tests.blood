@@ -1,0 +1,44 @@
+namespace sanguine
+
+test "total_note_bytes sums note text lengths" {
+    let notes = Vec.new<Note>()
+    notes.push(Note { id: 1, text: "hello", done: false })
+    notes.push(Note { id: 2, text: "world!", done: false })
+    let data = WorkspaceData {
+        notes,
+        active_file: "",
+        theme_light: false,
+        pair_code: "",
+        open_files: Vec.new(),
+        history: Vec.new(),
+        version: WORKSPACE_VERSION,
+        revision: 0u32,
+    }
+    assert total_note_bytes(data) == 11u64
+}
+
+test "new_pair_code returns a strong token" {
+    provide { std.sys.Host } {
+        let code = new_pair_code()
+        assert is_strong_pair_code(code)
+        assert code.starts_with("SANG-")
+    }
+}
+
+test "save_workspace writes primary and backup and reports both" {
+    provide { std.sys.Host } {
+        let data = ensure_workspace()
+        let outcome = save_workspace(data)
+        assert outcome == SaveOutcome.Both
+        assert std.sys.Fs.exists(WORKSPACE_FILE) ?? false
+        assert std.sys.Fs.exists(WORKSPACE_BACKUP) ?? false
+        let loaded = load_workspace()
+        assert loaded.notes.len() == data.notes.len()
+        assert loaded.pair_code == data.pair_code
+    }
+}
+
+test "total_note_bytes zero for empty workspace" {
+    let data = empty_workspace()
+    assert total_note_bytes(data) == 0u64
+}

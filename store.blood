@@ -16,6 +16,7 @@ pub fn empty_workspace() -> WorkspaceData {
         open_files: Vec.new(),
         history: Vec.new(),
         version: WORKSPACE_VERSION,
+        revision: 0u32,
     }
 }
 
@@ -34,25 +35,25 @@ fn random_hex(bytes: Vec<u8>) -> str {
     out
 }
 
-/// Generates a fresh 48-bit pair token in grouped `SANG-XXXX-XXXX-XXXX` form. 
+/// Generates a fresh 48-bit pair token in grouped `SANG-XXXX-XXXX-XXXX` form.
 /// Returns an empty string when OS entropy cannot supply random bytes, so that
 /// `ensure_workspace` leaves the workspace without a weak pair code (fail closed).
+/// Never falls back to a derivation: if entropy is short, return empty string and let
+/// `ensure_workspace` retry rather than generating a guessable token.
 pub fn new_pair_code() -> str needs { std.sys.Random } {
     let got: Option<Vec<u8>> = try { Option.Some(std.sys.Random.bytes(6u64)?) } catch { _ => Option.None }
     match got {
         .Some(bytes) => {
-            if bytes.len() == 6u64 {
-                let raw = random_hex(bytes).upper()
-                let out = std.text.with_capacity(20)
-                std.text.push(mut out, "SANG-")
-                std.text.push(mut out, raw[0..4])
-                std.text.push(mut out, "-")
-                std.text.push(mut out, raw[4..8])
-                std.text.push(mut out, "-")
-                std.text.push(mut out, raw[8..12])
-                return out
-            }
-            derive_pair_code("entropy-short")
+            if bytes.len() != 6u64 { return "".clone() }
+            let raw = random_hex(bytes).upper()
+            let out = std.text.with_capacity(20)
+            std.text.push(mut out, "SANG-")
+            std.text.push(mut out, raw[0..4])
+            std.text.push(mut out, "-")
+            std.text.push(mut out, raw[4..8])
+            std.text.push(mut out, "-")
+            std.text.push(mut out, raw[8..12])
+            return out
         },
         .None => "",
     }
@@ -152,15 +153,27 @@ fn decode_workspace(text: str) -> Option<WorkspaceData> {
     loaded
 }
 
+/// Compute the total byte size of all note texts in a workspace.
+pub fn total_note_bytes(data: WorkspaceData) -> u64 {
+    let total = 0u64
+    for i in 0..data.notes.len() {
+        total += data.notes[i].text.len()
+    }
+    total
+}
+
 /// Loads the persisted workspace. If the primary file is missing or corrupt, the last known-good
 /// backup is used; either failure falls back to an empty board rather than aborting startup.
+/// If the loaded workspace's note data exceeds the byte limit, an empty workspace is returned.
 pub fn load_workspace() -> WorkspaceData needs { std.sys.Fs } {
     let primary = read_candidate(WORKSPACE_FILE)
     if decode_workspace(primary) is .Some(data) {
+        if total_note_bytes(data) > MAX_WORKSPACE_BYTES { return empty_workspace() }
         return data
     }
     let backup = read_candidate(WORKSPACE_BACKUP)
     if decode_workspace(backup) is .Some(data) {
+        if total_note_bytes(data) > MAX_WORKSPACE_BYTES { return empty_workspace() }
         return data
     }
     empty_workspace()
@@ -169,17 +182,34 @@ pub fn load_workspace() -> WorkspaceData needs { std.sys.Fs } {
 /// Persists the workspace with atomic replace plus a mirrored recovery copy. The backup is
 /// written before the primary so the primary always holds the newest complete document. Both
 /// writes go through exclusive sibling temp files, so a crash cannot leave a torn JSON file.
-pub fn save_workspace(data: WorkspaceData) -> bool needs { std.sys.Fs } {
+@derive(Eq, Show)
+pub enum SaveOutcome {
+    PrimaryOnly,
+    BackupOnly,
+    Both,
+    Failed,
+}
+
+/// Persist the workspace. The primary file is written first; the backup mirrors it. If the
+/// primary write fails, we still attempt the backup so the last known-good document is not lost.
+pub fn save_workspace(data: WorkspaceData) -> SaveOutcome needs { std.sys.Fs } {
     let body = std.json.encode_pretty(data)
-    try {
-        std.sys.Fs.make_dir_all(WORKSPACE_DIR)?
-        // Write the new workspace to the primary file FIRST.
-        std.sys.Fs.write_atomic(WORKSPACE_FILE, body)?
-        // Then mirror it as a backup so a crash can recover from this exact state.
-        std.sys.Fs.write_atomic(WORKSPACE_BACKUP, body)?
-        true
-    } catch {
-        _ => false
+    let made_dir = try { std.sys.Fs.make_dir_all(WORKSPACE_DIR)?; true } catch { _ => false }
+    if !made_dir { return SaveOutcome.Failed }
+    let primary_ok = try { std.sys.Fs.write_atomic(WORKSPACE_FILE, body)?; true } catch { _ => false }
+    let backup_ok = try { std.sys.Fs.write_atomic(WORKSPACE_BACKUP, body)?; true } catch { _ => false }
+    if primary_ok && backup_ok { SaveOutcome.Both }
+    else if primary_ok { SaveOutcome.PrimaryOnly }
+    else if backup_ok { SaveOutcome.BackupOnly }
+    else { SaveOutcome.Failed }
+}
+
+/// True when the outcome means the primary workspace at least was written.
+pub fn save_succeeded(out: SaveOutcome) -> bool {
+    match out {
+        SaveOutcome.Both => true,
+        SaveOutcome.PrimaryOnly => true,
+        _ => false,
     }
 }
 
@@ -194,6 +224,7 @@ pub fn normalize_workspace(data: WorkspaceData) -> WorkspaceData {
         open_files: data.open_files.clone(),
         history: data.history.clone(),
         version: WORKSPACE_VERSION,
+        revision: data.revision,
     }
     if out.active_file.len() > 0 && out.open_files.len() == 0 {
         out.open_files.push(out.active_file.clone())

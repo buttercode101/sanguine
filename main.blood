@@ -36,8 +36,22 @@ fn cli_port() -> u16 needs { std.sys.Env } {
     port
 }
 
+fn cli_lan() -> bool needs { std.sys.Env } {
+    let lan = false
+    let i = 0u64
+    while i < 12u64 {
+        let cur = match std.sys.Env.arg(i) {
+            .Some(a) => a,
+            .None => break,
+        }
+        if cur == "--lan" || cur == "--listen=0.0.0.0" || cur == "--listen=any" { lan = true }
+        i += 1u64
+    }
+    lan
+}
+
 fn print_usage() needs { std.sys.Stdio } {
-    let usage = "Sanguine $APP_VERSION — local terminal, editor, notes, intent bar, and relay\n\nUsage:\n  sanguine                  launch the TUI workspace\n  sanguine relay [--port N] start the HTTP relay dashboard (default $DEFAULT_RELAY_PORT)\n  sanguine snapshot          print the workspace JSON snapshot\n  sanguine pair              print the workspace pair code\n  sanguine doctor            check workspace health\n  sanguine --version         show version\n  sanguine --help           show this help\n"
+    let usage = "Sanguine $APP_VERSION — local terminal, editor, notes, intent bar, and relay\n\nUsage:\n  sanguine                          launch the TUI workspace\n  sanguine relay [--port N] [--lan] start the HTTP relay (localhost by default; --lan binds all interfaces)\n  sanguine snapshot [--redacted]    print the workspace JSON snapshot\n  sanguine pair                      print the workspace pair code\n  sanguine doctor                    check workspace health\n  sanguine --version                 show version\n  sanguine --help                    show this help\n"
     let _ = try { std.sys.Stdio.write_out(usage)? } catch { _ => () }
 }
 
@@ -46,13 +60,19 @@ fn print_version() needs { std.sys.Stdio } {
     let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
 }
 
-fn run_relay(port: u16) -> u8 needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Random } {
+fn run_relay(port: u16, lan: bool) -> u8 needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let _ = ensure_workspace()
-    let listener = try { http.listen_on(http.ANY_ADDR, port)? } catch { _ => return 2u8 }
+    // Default to localhost (127.0.0.1). Binding to every interface only happens when the user
+    // explicitly passes --lan, so the network exposure matches what the startup message says.
+    let addr = if lan { http.ANY_ADDR } else { http.LOOPBACK }
+    let listener = try { http.listen_on(addr, port)? } catch { _ => return 2u8 }
     defer { std.sys.Net.close(move listener) ?? () }
     let signals = try { std.sys.Signals.open([.Int, .Term])? } catch { _ => return 3u8 }
     defer { signals.close() ?? () }
-    let options = http.ServeOptions { addr: http.ANY_ADDR }
+    let host = if lan { "0.0.0.0" } else { "127.0.0.1" }
+    let line = "Sanguine relay listening on http://${host}:${port} (pair-gated)\n"
+    let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
+    let options = http.ServeOptions { addr: addr, config: http.Config { max_body: 65536u64 } }
     let served = try { http.serve_on_signals(listener, signals, options, { _ => http.TickAction.Continue })?; true } catch { _ => false }
     if served { 0u8 } else { 4u8 }
 }
@@ -74,8 +94,27 @@ fn run_tui() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Ran
     if status == 0 { 0u8 } else { 1u8 }
 }
 
-fn run_snapshot() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+fn cli_redacted() -> bool needs { std.sys.Env } {
+    let redacted = false
+    let i = 0u64
+    while i < 12u64 {
+        let cur = match std.sys.Env.arg(i) {
+            .Some(a) => a,
+            .None => break,
+        }
+        if cur == "--redacted" { redacted = true }
+        i += 1u64
+    }
+    redacted
+}
+
+fn run_snapshot(redacted: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
     let data = ensure_workspace()
+    // Diagnostics-safe mode: hide the pair token so `sanguine snapshot --redacted` output can be
+    // shared in bug reports without leaking the relay credential.
+    if redacted {
+        data.pair_code = "[redacted]"
+    }
     let body = std.json.encode_pretty(data)
     let ok = try { std.sys.Stdio.write_out(body)?; true } catch { _ => false }
     if ok { 0u8 } else { 1u8 }
@@ -103,7 +142,13 @@ fn run_doctor() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sy
     let ws_label = if ws_exists { "present" } else { "missing" }
     lines_out.push(concat("workspace file: ", ws_label))
     lines_out.push("notes: ${loaded.notes.len()} tasks: ${task_count(loaded.notes)} done: ${done_count(loaded.notes)}")
-    lines_out.push("pair code: ${loaded.pair_code} strong=${is_strong_pair_code(loaded.pair_code)}")
+    // Never print the pair token in diagnostics; show only its strength so the relay credential
+    // cannot leak into logs, screenshots, or pasted bug reports. `sanguine pair` reveals it.
+    if is_strong_pair_code(loaded.pair_code) {
+        lines_out.push("pair code: strong=true (value hidden; run `sanguine pair` to reveal)")
+    } else {
+        lines_out.push("pair code: strong=false (weak or missing)")
+    }
     lines_out.push("open files: ${loaded.open_files.len()}")
     let relay_label = if relay_alive { concat("alive pid ", std.text.show(pid)) } else { "stopped" }
     lines_out.push(concat("relay: ", relay_label))
@@ -131,7 +176,7 @@ pub fn main() -> u8 {
         let first = cli_first_arg()
         if first == "relay" || first == "serve" {
             let port = cli_port()
-            run_relay(port)
+            run_relay(port, cli_lan())
         } else if first == "--help" || first == "-h" || first == "help" {
             print_usage()
             0u8
@@ -139,7 +184,7 @@ pub fn main() -> u8 {
             print_version()
             0u8
         } else if first == "snapshot" {
-            run_snapshot()
+            run_snapshot(cli_redacted())
         } else if first == "pair" {
             run_pair()
         } else if first == "doctor" {

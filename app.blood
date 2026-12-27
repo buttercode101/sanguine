@@ -114,11 +114,19 @@ fn sync_data(s: AppState) -> WorkspaceData {
         open_files,
         history: s.history.clone(),
         version: WORKSPACE_VERSION,
+        revision: 0u32,
     }
 }
 
 fn persist(s: AppState) -> bool needs { std.sys.Fs } {
-    save_workspace(sync_data(s))
+    save_succeeded(save_workspace(sync_data(s)))
+}
+
+/// Propagate persist result to the user; override any previous status if persistence fails.
+fn persist_check(mut s: AppState) needs { std.sys.Fs } {
+    if !persist(s) {
+        set_status(mut s, "Persistence failed.", false)
+    }
 }
 
 /// Builds the initial application state from disk: cwd, sidebar files, persisted notes, open
@@ -238,7 +246,7 @@ fn open_path(mut s: AppState, raw: str) needs { std.sys.Fs } {
         s.active = idx
         set_mode(mut s, .Editor)
         set_status(mut s, "Switched to $path", true)
-        let _ = persist(s)
+        persist_check(mut s)
         return
     }
     let loaded = load_file(path)
@@ -252,7 +260,7 @@ fn open_path(mut s: AppState, raw: str) needs { std.sys.Fs } {
     s.active = idx
     set_mode(mut s, .Editor)
     set_status(mut s, "Opened $path", true)
-    let _ = persist(s)
+    persist_check(mut s)
 }
 
 fn new_path(mut s: AppState, raw: str) needs { std.sys.Fs } {
@@ -334,7 +342,7 @@ fn close_active(mut s: AppState, force: bool) needs { std.sys.Fs } {
         set_mode(mut s, .Editor)
     }
     set_status(mut s, "Closed $path", true)
-    let _ = persist(s)
+    persist_check(mut s)
 }
 
 fn switch_to_buffer(mut s: AppState, idx: u64) needs { std.sys.Fs } {
@@ -343,7 +351,7 @@ fn switch_to_buffer(mut s: AppState, idx: u64) needs { std.sys.Fs } {
     s.mode = .Editor
     let path = s.buffers[idx].path.clone()
     set_status(mut s, "Buffer: $path", true)
-    let _ = persist(s)
+    persist_check(mut s)
 }
 
 fn cycle_buffer(mut s: AppState, delta: i64) needs { std.sys.Fs } {
@@ -478,7 +486,7 @@ fn toggle_relay(mut s: AppState) needs { std.sys.Fs, std.sys.Process } {
         set_status(mut s, "Relay stopped and PID file cleared.", true)
         return
     }
-    let _ = persist(s)
+    persist_check(mut s)
     let (ok, pid, detail) = start_relay(s.relay_port)
     set_mode(mut s, .Relay)
     set_status(mut s, detail, ok)
@@ -504,7 +512,11 @@ fn add_note(mut s: AppState, text: str, task: bool) needs { std.sys.Fs } {
     }
     let id = next_note_id(s.data.notes)
     s.data.notes.push(Note { id, text: body, done: false, task })
-    let _ = persist(s)
+    if !persist(s) {
+        set_mode(mut s, .Notes)
+        set_status(mut s, "Note #$id added in memory, but persistence failed.", false)
+        return
+    }
     set_mode(mut s, .Notes)
     if task {
         set_status(mut s, "Task #$id added.", true)
@@ -524,7 +536,11 @@ fn complete_task(mut s: AppState, raw: str) needs { std.sys.Fs } {
         .Some(id) => {
             let changed = toggle_note(mut s.data.notes, id)
             if changed {
-                let _ = persist(s)
+                if !persist(s) {
+                    set_mode(mut s, .Notes)
+                    set_status(mut s, "Toggled #$id in memory, but persistence failed.", false)
+                    return
+                }
                 set_mode(mut s, .Notes)
                 set_status(mut s, "Toggled #$id.", true)
             } else {
@@ -835,7 +851,7 @@ pub fn handle_command(mut s: AppState, raw: str) needs { std.sys.Fs, std.sys.Pro
         },
     }
     if text.len() > 0 {
-        let _ = persist(s)
+        persist_check(mut s)
     }
 }
 
@@ -1537,7 +1553,7 @@ fn draw_relay_pane(s: AppState, mut v: tui.View<Msg>) {
             v.text("  Relay process PID: ${s.relay_pid}", tui.TextOptions { foreground: th.text.foreground })
             v.text("  Remote visitors need ?pair= or the X-Sanguine-Pair header; bare / shows an unlock page.", tui.TextOptions { foreground: th.quiet.foreground })
             v.text("  Responses carry no-store, nosniff, CSP, and frame-deny headers. Plain HTTP only.", tui.TextOptions { foreground: th.quiet.foreground })
-            v.text("  Bound to all interfaces for LAN sharing; use only on trusted networks.", tui.TextOptions { foreground: th.quiet.foreground })
+            v.text("  Bound to localhost by default (127.0.0.1); --lan binds all interfaces for LAN sharing.", tui.TextOptions { foreground: th.quiet.foreground })
             v.text("", tui.TextOptions {})
             v.text("  Add /note or /todo and watch the dashboard update within 3 seconds.", tui.TextOptions { foreground: th.text.foreground })
         } else {

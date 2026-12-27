@@ -249,9 +249,10 @@ layer RelayApp: http.App needs { std.sys.Fs } {
                     open_files: data.open_files.clone(),
                     history: data.history.clone(),
                     version: WORKSPACE_VERSION,
+                    revision: data.revision + 1u32,
                 }
-                let ok = save_workspace(updated)
-                if !ok {
+                let saved = save_workspace(updated)
+                if !save_succeeded(saved) {
                     return harden(http.Response.text(500u16, "{\"error\":\"write failed\"}").with_content_type("application/json; charset=utf-8"))
                 }
                 let body = std.json.encode_pretty(updated)
