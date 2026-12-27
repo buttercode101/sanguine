@@ -53,3 +53,91 @@ test "local assistant answers product questions" {
 test "concat joins strings" {
     assert concat("san", "guine") == "sanguine"
 }
+
+test "planner routes task and share commands" {
+    let task = plan("/todo ship it")
+    assert task.kind == .Task
+    assert task.arg == "ship it"
+    let share = plan("/share")
+    assert share.kind == .Share
+}
+
+test "planner routes theme and close commands" {
+    let theme = plan("/theme")
+    assert theme.kind == .Theme
+    let close = plan("/close")
+    assert close.kind == .Close
+}
+
+test "planner routes find and goto commands" {
+    let find = plan("/find main")
+    assert find.kind == .Find
+    assert find.arg == "main"
+    let goto = plan("/goto 4")
+    assert goto.kind == .Goto
+    assert goto.arg == "4"
+}
+
+test "planner routes palette and clear commands" {
+    let palette = plan("/palette")
+    assert palette.kind == .Palette
+    let clear = plan("/clear")
+    assert clear.kind == .Clear
+}
+
+test "planner routes save and help commands" {
+    let save = plan("/save")
+    assert save.kind == .Save
+    let help = plan("/help")
+    assert help.kind == .Help
+}
+
+test "planner natural language: run tests and git" {
+    let tests = plan("run tests")
+    assert tests.kind == .Run
+    assert tests.arg == "blood test"
+    let status = plan("git status")
+    assert status.kind == .Run
+    assert status.arg == "git status"
+}
+
+test "planner natural language: where am I and disk space" {
+    let pwd = plan("where am i")
+    assert pwd.kind == .Run
+    assert pwd.arg == "pwd"
+    let disk = plan("disk space")
+    assert disk.kind == .Run
+    assert disk.arg == "df -h ."
+}
+
+test "planner natural language: processes and date" {
+    let ps = plan("processes")
+    assert ps.kind == .Run
+    let date = plan("what time is it")
+    assert date.kind == .Run
+    assert date.arg == "date"
+}
+
+test "mode names complete coverage" {
+    assert mode_name(.Editor) == "Editor"
+    assert mode_name(.Terminal) == "Terminal"
+    assert mode_name(.Notes) == "Notes"
+    assert mode_name(.Relay) == "Relay"
+    assert mode_from_name("notes") == .Some(.Notes)
+    assert mode_from_name("terminal") == .Some(.Terminal)
+    assert mode_from_name("relay") == .Some(.Relay)
+}
+
+test "local assistant: empty and unknown queries" {
+    assert answer("").len() > 0
+    assert answer("xyzzy random text").len() > 0
+    assert answer("pair code").contains("/share")
+    assert answer("relay").contains("/share") || answer("relay").contains("relay")
+}
+
+test "concat handles empty strings" {
+    assert concat("", "") == ""
+    assert concat("a", "") == "a"
+    assert concat("", "b") == "b"
+    assert concat("hello", " world") == "hello world"
+}

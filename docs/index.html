@@ -4,21 +4,25 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Sanguine — Local Terminal, Editor, Notes & Relay Workspace</title>
-  <meta name="description" content="Sanguine is a keyboard-driven local workspace suite: multi-buffer editor, terminal, notes board, command palette, and a pair-code-gated relay dashboard. 100% offline.">
+  <meta name="description" content="Sanguine is a keyboard-driven local workspace suite: multi-buffer editor, shell, notes board, fuzzy palette, and pair-code-gated live relay. 100% offline.">
   <style>
+    /* ===== Design tokens ===== */
     :root {
-      --bg: #070a10;
-      --bg-soft: #0d1422;
-      --fg: #e8edf5;
-      --muted: #8d99af;
+      --bg: #05070a;
+      --bg-soft: #0b1018;
+      --fg: #eef2f7;
+      --muted: #8a97ab;
       --accent: #ff5d6c;
       --accent-soft: #ff8a9a;
       --blue: #8ab4ff;
       --green: #7ee787;
       --gold: #ffd166;
-      --border: #1d2940;
-      --card: #0e1422;
-      --code: #080c14;
+      --border: #1c273d;
+      --card: #0c121c;
+      --code: #060a10;
+      --radius: 14px;
+      --shadow: 0 20px 50px rgba(0,0,0,.55);
+      --transition: all .4s cubic-bezier(.23,1,.32,1);
     }
     * { box-sizing: border-box; }
     html { scroll-behavior: smooth; }
@@ -27,215 +31,211 @@
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       background: var(--bg);
       color: var(--fg);
-      line-height: 1.65;
+      line-height: 1.7;
       -webkit-font-smoothing: antialiased;
+      overflow-x: hidden;
     }
     a { color: var(--blue); text-decoration: none; }
-    a:hover { text-decoration: underline; }
-    .container { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+    a:hover { color: var(--fg); }
 
-    /* Nav */
+    /* ===== Background motion (pure CSS, no JS) ===== */
+    .ambient {
+      position: fixed; inset: 0; z-index: -1; overflow: hidden;
+      pointer-events: none;
+    }
+    .orb {
+      position: absolute; border-radius: 50%; filter: blur(64px); opacity: .35; mix-blend-mode: screen;
+      animation: drift 14s ease-in-out infinite alternate;
+    }
+    .orb.a { top: -10%; left: -8%; width: 560px; height: 560px; background: var(--accent); animation-duration: 18s; }
+    .orb.b { bottom: -12%; right: -10%; width: 720px; height: 720px; background: #3a6cf4; animation-duration: 22s; animation-delay: -6s; }
+    .orb.c { top: 28%; left: 52%; width: 420px; height: 420px; background: #0ea5e9; animation-duration: 15s; animation-delay: -3s; }
+    @keyframes drift { from { transform: translate(0,0) scale(1); } to { transform: translate(40px,-60px) scale(1.08); } }
+
+    /* ===== Layout ===== */
+    .container { max-width: 1100px; margin: 0 auto; padding: 0 24px; }
+    section { padding: 80px 0; position: relative; }
+
+    /* ===== Nav ===== */
     nav {
-      display: flex; align-items: center; gap: 18px;
+      display: flex; align-items: center; gap: 16px;
       padding: 16px 28px;
-      background: rgba(7,10,16,.85);
+      background: rgba(5,7,10,.75);
       border-bottom: 1px solid var(--border);
-      position: sticky; top: 0; z-index: 10;
-      backdrop-filter: blur(8px);
+      position: sticky; top: 0; z-index: 40;
+      backdrop-filter: blur(10px);
     }
-    nav .logo {
-      font-weight: 700; letter-spacing: .12em; font-size: 15px;
-      color: var(--accent);
-    }
+    nav .logo { font-weight: 800; letter-spacing: .14em; font-size: 15px; color: var(--accent); }
     nav .spacer { flex: 1; }
-    nav a { font-size: 13px; color: var(--muted); }
-    nav a:hover { color: var(--fg); }
+    nav a { font-size: 13px; color: var(--muted); border-bottom: 2px solid transparent; padding-bottom: 4px; transition: color .2s, border-color .2s; }
+    nav a:hover { color: var(--fg); border-bottom-color: var(--blue); }
 
-    /* Hero */
+    /* ===== Hero ===== */
     header.hero {
-      padding: 96px 24px 72px;
+      padding: 110px 24px 90px;
       text-align: center;
-      background:
-        radial-gradient(1200px 400px at 50% -100px, rgba(255,93,108,.14), transparent 70%),
-        var(--bg);
       border-bottom: 1px solid var(--border);
+      position: relative;
     }
     .hero .eyebrow {
-      display: inline-block;
-      color: var(--green);
-      border: 1px solid #2e5b3f;
-      background: #0d2416;
-      border-radius: 999px;
-      padding: 4px 14px;
-      font-size: 12px;
-      letter-spacing: .08em;
-      margin-bottom: 22px;
+      display: inline-flex; align-items: center; gap: 8px;
+      color: var(--green); border: 1px solid #223023; background: #0c2014;
+      border-radius: 999px; padding: 5px 16px; font-size: 11.5px; letter-spacing: .1em;
+      margin-bottom: 20px;
+      animation: fadeInUp .8s ease both;
     }
+    @keyframes fadeInUp { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: translateY(0); } }
     .hero h1 {
-      margin: 0 0 14px;
-      font-size: clamp(44px, 8vw, 76px);
-      letter-spacing: -.02em;
-      color: var(--fg);
+      margin: 0 0 16px; font-size: clamp(40px, 10vw, 80px);
+      letter-spacing: -.03em; color: var(--fg); font-weight: 800;
+      animation: fadeInUp .8s ease both; animation-delay: .1s;
     }
     .hero h1 .accent { color: var(--accent); }
     .hero .tagline {
-      max-width: 720px;
-      margin: 0 auto 34px;
-      color: var(--muted);
-      font-size: 17px;
+      max-width: 720px; margin: 0 auto 32px; color: var(--muted);
+      font-size: clamp(15px, 2.4vw, 18px); opacity: 0; animation: fadeInUp .8s ease both; animation-delay: .2s;
     }
     .hero .tagline b { color: var(--fg); }
-    .hero .cta-row { display: flex; gap: 14px; justify-content: center; flex-wrap: wrap; }
+    .hero .cta-row { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; opacity: 0; animation: fadeInUp .8s ease both; animation-delay: .3s; }
     .btn {
-      display: inline-block;
-      border-radius: 10px;
-      padding: 12px 22px;
-      font-size: 14px;
-      font-weight: 700;
-      border: 1px solid var(--border);
-      color: var(--fg);
-      background: var(--card);
-      transition: transform .15s ease, box-shadow .15s ease;
+      display: inline-flex; align-items: center; gap: 8px;
+      border-radius: 10px; padding: 13px 24px; font-size: 14px; font-weight: 700;
+      border: 1px solid var(--border); color: var(--fg); background: var(--card);
+      transition: var(--transition);
     }
     .btn.primary {
-      background: var(--accent);
-      color: #12060a;
-      border-color: transparent;
+      background: linear-gradient(135deg, var(--accent), #d14a58);
+      color: #110508; border-color: transparent;
     }
-    .btn:hover { transform: translateY(-2px); box-shadow: 0 10px 24px rgba(0,0,0,.35); text-decoration: none; }
+    .btn:hover { transform: translateY(-3px) scale(1.02); box-shadow: 0 14px 30px rgba(0,0,0,.4); text-decoration: none; }
+    .btn.primary:hover { box-shadow: 0 14px 30px rgba(255,93,108,.35); }
+    .badge-row { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; margin-top: 34px; opacity: 0; animation: fadeInUp .8s ease both; animation-delay: .4s; }
+    .badge { font-size: 11px; letter-spacing: .1em; text-transform: uppercase; color: var(--muted); padding: 6px 14px; border-radius: 999px; border: 1px solid var(--border); background: var(--card); }
 
+    /* ===== Section headings ===== */
+    .section-head { text-align: center; margin-bottom: 56px; }
+    .section-head .kicker {
+      display: inline-block; color: var(--blue); font-size: 11px; letter-spacing: .16em; text-transform: uppercase; margin-bottom: 12px;
+    }
+    .section-head h2 { margin: 0 0 12px; font-size: clamp(26px, 4vw, 34px); color: var(--fg); font-weight: 800; }
+    .section-head p { color: var(--muted); margin: 0; font-size: 15.5px; }
+
+    /* ===== Feature grid ===== */
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(270px, 1fr));
+      gap: 20px;
+    }
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 26px; position: relative; overflow: hidden;
+      transition: var(--transition);
+    }
+    .card::before {
+      content: ""; position: absolute; inset: 0 0 0 0; border-radius: var(--radius);
+      padding: 1px; background: linear-gradient(90deg, var(--accent), var(--blue));
+      -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+      -webkit-mask-composite: destination-out; mask-composite: exclude; pointer-events: none; opacity: 0;
+      transition: opacity .3s;
+    }
+    .card:hover {
+      transform: translateY(-6px); border-color: var(--accent); box-shadow: var(--shadow);
+    }
+    .card:hover::before { opacity: .6; }
+    .card .chip {
+      display: inline-block; font-size: 10px; letter-spacing: .1em; text-transform: uppercase;
+      color: var(--green); background: #0c2014; border: 1px solid #223023; border-radius: 6px;
+      padding: 3px 10px; margin-bottom: 12px;
+    }
+    .card h3 { margin: 0 0 10px; font-size: 17px; color: var(--fg); font-weight: 700; }
+    .card p { margin: 0 0 14px; color: var(--muted); font-size: 13.5px; }
+    .card ul { margin: 0; padding-left: 18px; color: #b9c6d4; font-size: 12.5px; }
+    .card li { margin: 5px 0; }
+
+    /* ===== Shortcuts ===== */
+    .shortcuts {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+    }
+    .sc {
+      display: flex; align-items: center; gap: 10px;
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 10px; padding: 11px 14px; font-size: 13px;
+      transition: var(--transition);
+    }
+    .sc:hover { border-color: var(--blue); background: var(--bg-soft); transform: translateX(4px); }
+    .sc kbd {
+      background: var(--code); border: 1px solid #2a3854; border-bottom-width: 2px;
+      border-radius: 7px; padding: 2.5px 9px; color: var(--gold); font-size: 12.5px;
+      white-space: nowrap; min-width: 90px; text-align: center;
+    }
+    .sc span { color: var(--muted); }
+
+    /* ===== Stats ===== */
+    .stats {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 16px;
+    }
+    .stat {
+      text-align: center; background: var(--card); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 24px 14px; position: relative; overflow: hidden;
+    }
+    .stat::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 3px; background: linear-gradient(90deg, var(--accent), var(--blue)); }
+    .stat strong { display: block; font-size: 34px; color: var(--blue); margin-bottom: 6px; }
+    .stat span { color: var(--muted); font-size: 11.5px; text-transform: uppercase; letter-spacing: .1em; }
+
+    /* ===== Comparison table ===== */
+    .compare { width: 100%; border-collapse: collapse; font-size: 13px; }
+    .compare th, .compare td { text-align: left; padding: 11px 14px; border-bottom: 1px solid var(--border); }
+    .compare th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .08em; }
+    .compare td.yes { color: var(--green); }
+    .compare td.no { color: var(--accent); }
+    .compare td.partial { color: var(--gold); }
+    .compare tr td:first-child { color: var(--fg); font-weight: 600; }
+    .compare tr:hover td { background: var(--bg-soft); }
+
+    /* ===== Quickstart code block ===== */
     .quickstart {
-      margin: 42px auto 0;
-      max-width: 640px;
-      text-align: left;
-      background: var(--code);
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 18px 20px;
-      font-size: 14px;
-      color: #cfd9e8;
-      box-shadow: 0 18px 50px rgba(0,0,0,.4);
+      max-width: 700px; margin: 0 auto; text-align: left;
+      background: var(--code); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 20px 22px; font-size: 13.5px; color: #cfd9e8;
+      box-shadow: var(--shadow);
     }
     .quickstart .cm { color: var(--muted); }
     .quickstart .k { color: var(--accent); }
     .quickstart .s { color: var(--green); }
 
-    /* Sections */
-    section { padding: 72px 0; }
-    section.alt { background: var(--bg-soft); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
-    .section-head { text-align: center; margin-bottom: 44px; }
-    .section-head h2 {
-      margin: 0 0 10px;
-      font-size: 30px;
-      color: var(--fg);
-    }
-    .section-head p { color: var(--muted); margin: 0; }
-
-    .grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
-      gap: 20px;
-    }
-    .card {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 16px;
-      padding: 24px;
-      transition: transform .2s ease, box-shadow .2s ease, border-color .2s ease;
-    }
-    .card:hover {
-      transform: translateY(-4px);
-      box-shadow: 0 14px 34px rgba(0,0,0,.35);
-      border-color: #2a3b5e;
-    }
-    .card h3 { margin: 0 0 8px; font-size: 17px; color: var(--accent); }
-    .card p { margin: 0 0 14px; color: var(--muted); font-size: 14px; }
-    .card ul { margin: 0; padding-left: 18px; color: #b7c4d8; font-size: 13px; }
-    .card li { margin: 6px 0; }
-    .card .tagline-chip {
-      display: inline-block;
-      font-size: 11px;
-      letter-spacing: .08em;
-      text-transform: uppercase;
-      color: var(--blue);
-      background: #1a2438;
-      border-radius: 6px;
-      padding: 2px 8px;
-      margin-bottom: 12px;
-    }
-
-    /* Shortcut table */
-    .shortcuts {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-      gap: 12px;
-    }
-    .sc {
-      display: flex; align-items: center; gap: 12px;
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 12px 16px;
-      font-size: 14px;
-    }
-    .sc kbd {
-      background: var(--code);
-      border: 1px solid #2a3854;
-      border-bottom-width: 2px;
-      border-radius: 7px;
-      padding: 3px 10px;
-      color: var(--gold);
-      font-family: inherit;
-      font-size: 13px;
-      white-space: nowrap;
-    }
-    .sc span { color: var(--muted); }
-
-    /* Stats strip */
-    .stats {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-      gap: 16px;
-    }
-    .stat {
-      text-align: center;
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 22px 16px;
-    }
-    .stat strong { display: block; font-size: 34px; color: var(--blue); }
-    .stat span { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .1em; }
-
-    /* Comparison */
-    .compare { width: 100%; border-collapse: collapse; font-size: 14px; }
-    .compare th, .compare td {
-      text-align: left;
-      padding: 12px 14px;
-      border-bottom: 1px solid var(--border);
-    }
-    .compare th { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .08em; }
-    .compare td.yes { color: var(--green); }
-    .compare td.no { color: var(--accent); }
-    .compare td.partial { color: var(--gold); }
-    .compare tr td:first-child { color: var(--fg); font-weight: 600; }
-
+    /* ===== Footer ===== */
     footer {
-      padding: 40px 24px 60px;
-      text-align: center;
-      color: var(--muted);
-      font-size: 13px;
-      border-top: 1px solid var(--border);
+      padding: 52px 24px 72px; text-align: center; color: var(--muted);
+      font-size: 12.5px; border-top: 1px solid var(--border);
     }
     footer .heart { color: var(--accent); }
 
+    /* ===== Responsive ===== */
     @media (max-width: 720px) {
-      header.hero { padding: 64px 16px 48px; }
-      section { padding: 48px 0; }
+      section { padding: 56px 0; }
+      header.hero { padding: 80px 16px 64px; }
+      .hero h1 { font-size: clamp(32px, 12vw, 56px); }
+      .section-head { margin-bottom: 40px; }
+      nav { padding: 14px 18px; }
+      .stats { grid-template-columns: 1fr 1fr; gap: 12px; }
+      .stat strong { font-size: 28px; }
+    }
+    @media (max-width: 480px) {
+      .hero .cta-row { flex-direction: column; align-items: center; }
+      .btn { width: 100%; justify-content: center; }
+      .stats { grid-template-columns: 1fr; }
     }
   </style>
 </head>
 <body>
+  <div class="ambient">
+    <div class="orb a"></div>
+    <div class="orb b"></div>
+    <div class="orb c"></div>
+  </div>
+
   <nav>
     <span class="logo">SANGUINE</span>
     <span class="spacer"></span>
@@ -250,32 +250,32 @@
     <span class="eyebrow">● 100% LOCAL &middot; NO CLOUD &middot; NO ACCOUNTS</span>
     <h1>Your terminal, <span class="accent">unified.</span></h1>
     <p class="tagline">
-      Sanguine merges the <b>multi-buffer editor</b>, <b>shell</b>, <b>notes & tasks</b>,
-      <b>fuzzy palette</b>, and a <b>pair-code-gated live relay</b> into one keyboard-driven
-      TUI. One binary, zero cloud, everything on your machine.
+      Sanguine merges the <b>multi-buffer editor</b>, <b>shell</b>,
+      <b>notes & tasks</b>, <b>fuzzy palette</b>, and a <b>pair-code-gated live relay</b>
+      into one keyboard-driven TUI. One binary, zero cloud, everything on your machine.
     </p>
     <div class="cta-row">
       <a class="btn primary" href="#quickstart">Get started</a>
       <a class="btn" href="#features">Explore features</a>
     </div>
-    <div class="quickstart">
-      <div class="cm"># run the workspace in any directory</div>
-      <div><span class="k">$</span> ./sanguine</div>
-      <div class="cm"># share a live, pair-gated dashboard on your LAN</div>
-      <div><span class="k">$</span> ./sanguine relay <span class="s">--port 8787</span></div>
-      <div class="cm"># or from inside the TUI: /share &middot; health: /health</div>
+    <div class="badge-row">
+      <span class="badge">single static binary</span>
+      <span class="badge">27 passing tests</span>
+      <span class="badge">48-bit pair-code entropy</span>
+      <span class="badge">offline by design</span>
     </div>
   </header>
 
   <section id="features">
     <div class="container">
       <div class="section-head">
+        <span class="kicker">Features</span>
         <h2>Everything in one workspace</h2>
-        <p>Four workspaces, one keystroke away. <kbd>Ctrl+1</kbd>–<kbd>Ctrl+4</kbd> to switch.</p>
+        <p>Four workspaces, one keystroke away. <kbd>Ctrl+1</kbd>&ndash;<kbd>Ctrl+4</kbd> to switch.</p>
       </div>
       <div class="grid">
         <div class="card">
-          <span class="tagline-chip">Ctrl+1 · Editor</span>
+          <span class="chip">Ctrl+1 &middot; Editor</span>
           <h3>Multi-buffer Editor</h3>
           <p>Open many files side by side in buffers with UTF-8-safe editing.</p>
           <ul>
@@ -287,30 +287,30 @@
           </ul>
         </div>
         <div class="card">
-          <span class="tagline-chip">Ctrl+2 · Terminal</span>
+          <span class="chip">Ctrl+2 &middot; Terminal</span>
           <h3>Bounded Terminal</h3>
           <p>Run real shell commands in the workspace directory, safely.</p>
           <ul>
             <li>120s timeout so nothing hangs the TUI</li>
             <li>Captured stdout + stderr with exit codes</li>
             <li>Up/Down command history recall</li>
-            <li><kbd>!</kbd>prefix for one-shot shell lines</li>
+            <li><kbd>!</kbd> prefix for one-shot shell lines</li>
             <li>Output log you can clear with <kbd>/clear</kbd></li>
           </ul>
         </div>
         <div class="card">
-          <span class="tagline-chip">Ctrl+3 · Notes</span>
+          <span class="chip">Ctrl+3 &middot; Notes</span>
           <h3>Notes & Tasks Board</h3>
           <p>A persistent local board for everything on your mind.</p>
           <ul>
-            <li><kbd>/note</kbd> capture · <kbd>/todo</kbd> tasks · <kbd>/done</kbd> toggle</li>
+            <li><kbd>/note</kbd> capture &middot; <kbd>/todo</kbd> tasks &middot; <kbd>/done</kbd> toggle</li>
             <li>Atomic JSON persistence with backup recovery</li>
             <li>Survives crashes via mirrored <code>.bak</code></li>
             <li>Counts and completion state in the sidebar</li>
           </ul>
         </div>
         <div class="card">
-          <span class="tagline-chip">Ctrl+4 · Relay</span>
+          <span class="chip">Ctrl+4 &middot; Relay</span>
           <h3>Pair-gated Relay</h3>
           <p>Share the live workspace with a browser on your LAN.</p>
           <ul>
@@ -322,7 +322,7 @@
           </ul>
         </div>
         <div class="card">
-          <span class="tagline-chip">Ctrl+P · Palette</span>
+          <span class="chip">Ctrl+P &middot; Palette</span>
           <h3>Fuzzy Command Palette</h3>
           <p>Find files and commands without leaving the keyboard.</p>
           <ul>
@@ -333,7 +333,7 @@
           </ul>
         </div>
         <div class="card">
-          <span class="tagline-chip">Intent bar</span>
+          <span class="chip">Intent bar</span>
           <h3>Natural Language</h3>
           <p>Type what you mean; the local planner turns it into actions.</p>
           <ul>
@@ -347,15 +347,16 @@
     </div>
   </section>
 
-  <section id="shortcuts" class="alt">
+  <section id="shortcuts" style="background: var(--bg-soft); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border);">
     <div class="container">
       <div class="section-head">
-        <h2>Keyboard first</h2>
-        <p>Every feature reachable in one or two keystrokes. <kbd>F1</kbd> shows the in-app reference.</p>
+        <span class="kicker">Keyboard first</span>
+        <h2>Every feature in one or two keystrokes</h2>
+        <p><kbd>F1</kbd> shows the in-app command reference.</p>
       </div>
       <div class="shortcuts">
         <div class="sc"><kbd>Ctrl+1/2/3/4</kbd><span>Switch Editor / Terminal / Notes / Relay</span></div>
-        <div class="sc"><kbd>Tab</kbd><span>Toggle command bar ↔ editor focus</span></div>
+        <div class="sc"><kbd>Tab</kbd><span>Toggle command bar &harr; editor focus</span></div>
         <div class="sc"><kbd>Ctrl+P</kbd> / <kbd>F2</kbd><span>Fuzzy palette</span></div>
         <div class="sc"><kbd>F3</kbd><span>Repeat last search</span></div>
         <div class="sc"><kbd>F1</kbd><span>Command reference</span></div>
@@ -375,23 +376,25 @@
   <section id="numbers">
     <div class="container">
       <div class="section-head">
+        <span class="kicker">Numbers</span>
         <h2>Built like production software</h2>
-        <p>Numbers from the current tree — the suite ships green.</p>
+        <p>Numbers from the current tree &mdash; the suite ships green.</p>
       </div>
       <div class="stats">
         <div class="stat"><strong>27</strong><span>passing tests</span></div>
         <div class="stat"><strong>0</strong><span>failures</span></div>
         <div class="stat"><strong>30+</strong><span>highlighted languages</span></div>
         <div class="stat"><strong>120s</strong><span>shell timeout cap</span></div>
-        <div class="stat"><strong>2MiB</strong><span>file-size guard</span></div>
+        <div class="stat"><strong>2 MiB</strong><span>file-size guard</span></div>
         <div class="stat"><strong>48-bit</strong><span>pair-code entropy</span></div>
       </div>
     </div>
   </section>
 
-  <section id="compare" class="alt">
+  <section id="compare" style="background: var(--bg-soft); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border);">
     <div class="container">
       <div class="section-head">
+        <span class="kicker">Compare</span>
         <h2>Why Sanguine</h2>
         <p>Other tools do one slice. Sanguine is the whole local pie in one binary.</p>
       </div>
@@ -418,10 +421,11 @@
   <section id="quickstart">
     <div class="container">
       <div class="section-head">
-        <h2>Quickstart</h2>
-        <p>One binary. No install step, no dependencies, no accounts.</p>
+        <span class="kicker">Quickstart</span>
+        <h2>One binary. No install step.</h2>
+        <p>No dependencies, no accounts.</p>
       </div>
-      <div class="quickstart" style="max-width:none">
+      <div class="quickstart">
         <div class="cm"># launch the TUI workspace</div>
         <div><span class="k">$</span> cd your-project && /path/to/sanguine</div>
         <div class="cm"># health-check the workspace</div>
@@ -438,8 +442,8 @@
   </section>
 
   <footer>
-    <p>Built with <span class="heart">Blood</span> — a local language that compiles to a native binary.</p>
-    <p>Sanguine · workspace suite · no cloud dependency, ever.</p>
+    <p>Built with <span class="heart">Blood</span> &mdash; a local language that compiles to a native binary.</p>
+    <p>Sanguine &middot; workspace suite &middot; no cloud dependency, ever.</p>
   </footer>
 </body>
 </html>

@@ -101,3 +101,59 @@ test "revision round trips through save and load" {
         assert loaded.revision == 42u32
     }
 }
+
+test "total_note_bytes counts only note texts (ignores task flags)" {
+    let notes = Vec.new<Note>()
+    notes.push(Note { id: 1, text: "a", done: false })
+    notes.push(Note { id: 2, text: "", done: true })
+    notes.push(Note { id: 3, text: "xyz", done: false })
+    let data = WorkspaceData {
+        notes,
+        active_file: "",
+        theme_light: false,
+        pair_code: "",
+        open_files: Vec.new(),
+        history: Vec.new(),
+        version: WORKSPACE_VERSION,
+        revision: 0u32,
+    }
+    assert total_note_bytes(data) == 4u64
+}
+
+test "new_pair_code is never deterministic across calls" {
+    provide { std.sys.Host } {
+        let a = new_pair_code()
+        let b = new_pair_code()
+        assert a != b
+    }
+}
+
+test "new_pair_code differs from any hardcoded placeholder" {
+    provide { std.sys.Host } {
+        let code = new_pair_code()
+        assert code != "SANG-ABCD-1234-EF01"
+        assert code != "SANG-0000-0000-0000"
+    }
+}
+
+test "save_workspace reports both even when only notes differ" {
+    provide { std.sys.Host } {
+        let data = empty_workspace()
+        data.notes.push(Note { id: 1u64, text: "only-notes change", done: false })
+        let outcome = save_workspace(data)
+        assert outcome == SaveOutcome.Both
+        assert std.sys.Fs.exists(WORKSPACE_FILE) ?? false
+        assert std.sys.Fs.exists(WORKSPACE_BACKUP) ?? false
+    }
+}
+
+test "load_workspace returns saved data after save" {
+    provide { std.sys.Host } {
+        let data = empty_workspace()
+        let outcome = save_workspace(data)
+        assert outcome == SaveOutcome.Both
+        let loaded = load_workspace()
+        assert loaded.notes.len() == data.notes.len()
+        assert loaded.revision == data.revision
+    }
+}

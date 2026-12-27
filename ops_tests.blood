@@ -68,3 +68,46 @@ test "relay html escapes note text" {
     assert html.contains("SANG-4242")
     assert html.contains("http-equiv=\"refresh\"")
 }
+
+test "relay html escapes note text with XSS payloads" {
+    let notes = Vec.new<Note>()
+    notes.push(Note { id: 7, text: "<script>alert(1)</script>", done: false })
+    notes.push(Note { id: 8, text: "<img src=x onerror=alert(2)>", done: false })
+    let data = WorkspaceData {
+        notes,
+        active_file: "a&b.blood".clone(),
+        theme_light: false,
+        pair_code: "SANG-ABCD-1234-EF01".clone(),
+        open_files: Vec.new(),
+        history: Vec.new(),
+        version: WORKSPACE_VERSION,
+    }
+    let files = Vec.new<str>()
+    files.push("a&b.blood".clone())
+    let html = relay_html(data, "a&b.blood", "<active>", files, "SANG-4242")
+    assert !html.contains("<script>")
+    assert html.contains("&lt;script&gt;")
+    assert html.contains("&lt;img")
+    assert html.contains("&lt;active&gt;")
+    assert html.contains("SANG-4242")
+    assert html.contains("http-equiv=\"refresh\"")
+}
+
+
+
+test "shell runner handles command failure" {
+    provide { std.sys.Host } {
+        let bad = run_shell("exit 3", ".")
+        assert !bad.ok
+        assert bad.exit_code == 3
+        let nonexistent = run_shell("command_that_does_not_exist_xyz", ".")
+        assert !nonexistent.ok
+    }
+}
+
+test "shell runner captures stdout and stderr combined" {
+    provide { std.sys.Host } {
+        let out = run_shell("printf 'out' ; printf 'err' >&2", ".")
+        assert out.output == "out\nerr"
+    }
+}
