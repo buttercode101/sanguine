@@ -17,6 +17,11 @@ test "total_note_bytes sums note text lengths" {
     assert total_note_bytes(data) == 11u64
 }
 
+test "total_note_bytes zero for empty workspace" {
+    let data = empty_workspace()
+    assert total_note_bytes(data) == 0u64
+}
+
 test "new_pair_code returns a strong token" {
     provide { std.sys.Host } {
         let code = new_pair_code()
@@ -38,7 +43,61 @@ test "save_workspace writes primary and backup and reports both" {
     }
 }
 
-test "total_note_bytes zero for empty workspace" {
-    let data = empty_workspace()
-    assert total_note_bytes(data) == 0u64
+test "save_workspace fails when encoded body exceeds byte limit" {
+    provide { std.sys.Host } {
+        let notes = Vec.new<Note>()
+        // Build a note whose text alone exceeds MAX_WORKSPACE_BYTES.
+        let big = std.text.with_capacity(MAX_WORKSPACE_BYTES + 1u64)
+        let chunk = "x"
+        let i = 0u64
+        while i < MAX_WORKSPACE_BYTES + 1u64 {
+            std.text.push(mut big, chunk)
+            i += 1u64
+        }
+        notes.push(Note { id: 1, text: big, done: false })
+        let data = WorkspaceData {
+            notes,
+            active_file: "",
+            theme_light: false,
+            pair_code: "",
+            open_files: Vec.new(),
+            history: Vec.new(),
+            version: WORKSPACE_VERSION,
+            revision: 0u32,
+        }
+        let outcome = save_workspace(data)
+        assert outcome == SaveOutcome.Failed
+    }
+}
+
+test "save_workspace succeeds when within byte limit" {
+    provide { std.sys.Host } {
+        let notes = Vec.new<Note>()
+        notes.push(Note { id: 1, text: "short note", done: false })
+        let data = WorkspaceData {
+            notes,
+            active_file: "",
+            theme_light: false,
+            pair_code: "",
+            open_files: Vec.new(),
+            history: Vec.new(),
+            version: WORKSPACE_VERSION,
+            revision: 0u32,
+        }
+        let outcome = save_workspace(data)
+        assert outcome == SaveOutcome.Both
+        assert std.sys.Fs.exists(WORKSPACE_FILE) ?? false
+        assert std.sys.Fs.exists(WORKSPACE_BACKUP) ?? false
+    }
+}
+
+test "revision round trips through save and load" {
+    provide { std.sys.Host } {
+        let data = empty_workspace()
+        data.revision = 42u32
+        let outcome = save_workspace(data)
+        assert outcome == SaveOutcome.Both
+        let loaded = load_workspace()
+        assert loaded.revision == 42u32
+    }
 }

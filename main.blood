@@ -44,7 +44,12 @@ fn cli_lan() -> bool needs { std.sys.Env } {
             .Some(a) => a,
             .None => break,
         }
-        if cur == "--lan" || cur == "--listen=0.0.0.0" || cur == "--listen=any" { lan = true }
+        if cur == "--lan" || cur == "--listen" || cur == "--listen=0.0.0.0" || cur == "--listen=any" {
+            lan = true
+        } else if cur.starts_with("--listen=") {
+            let val = cur[9..]
+            if val == "0.0.0.0" || val == "any" { lan = true }
+        }
         i += 1u64
     }
     lan

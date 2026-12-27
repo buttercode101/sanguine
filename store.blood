@@ -194,6 +194,8 @@ pub enum SaveOutcome {
 /// primary write fails, we still attempt the backup so the last known-good document is not lost.
 pub fn save_workspace(data: WorkspaceData) -> SaveOutcome needs { std.sys.Fs } {
     let body = std.json.encode_pretty(data)
+    // Write-side size guard: the encoded workspace must not exceed the byte limit.
+    if body.len() > MAX_WORKSPACE_BYTES { return SaveOutcome.Failed }
     let made_dir = try { std.sys.Fs.make_dir_all(WORKSPACE_DIR)?; true } catch { _ => false }
     if !made_dir { return SaveOutcome.Failed }
     let primary_ok = try { std.sys.Fs.write_atomic(WORKSPACE_FILE, body)?; true } catch { _ => false }
@@ -257,6 +259,7 @@ pub fn ensure_workspace() -> WorkspaceData needs { std.sys.Fs, std.sys.Random } 
     let changed = data.version != loaded.version || data.pair_code != loaded.pair_code
         || data.open_files.len() != loaded.open_files.len() || data.history.len() != loaded.history.len()
         || data.active_file != loaded.active_file
+        || data.revision != loaded.revision  // stale-disk detection via revision field
     let canonical = normalize_pair_code(data.pair_code)
     if canonical != data.pair_code {
         data.pair_code = canonical
