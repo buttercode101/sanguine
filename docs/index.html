@@ -212,20 +212,137 @@
     }
     footer .heart { color: var(--accent); }
 
-    /* ===== Responsive ===== */
-    @media (max-width: 720px) {
-      section { padding: 56px 0; }
-      header.hero { padding: 80px 16px 64px; }
-      .hero h1 { font-size: clamp(32px, 12vw, 56px); }
-      .section-head { margin-bottom: 40px; }
-      nav { padding: 14px 18px; }
-      .stats { grid-template-columns: 1fr 1fr; gap: 12px; }
-      .stat strong { font-size: 28px; }
+    /* ===== Responsive — progressive breakpoints ===== */
+    /* Large desktop: constrain container width */
+    @media (min-width: 1400px) {
+      .container { max-width: 1200px; }
     }
+
+    /* Desktop/laptop */
+    @media (max-width: 1100px) {
+      .container { padding: 0 20px; }
+      section { padding: 72px 0; }
+      .grid { gap: 16px; }
+      .card { padding: 22px; }
+    }
+
+    /* Tablet */
+    @media (max-width: 900px) {
+      section { padding: 64px 0; }
+      .hero h1 { font-size: clamp(36px, 8vw, 64px); }
+      .hero .tagline { font-size: clamp(14px, 2vw, 17px); }
+      .shortcuts { grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); }
+      .sc { padding: 10px 12px; font-size: 12.5px; }
+      .sc kbd { min-width: 80px; font-size: 12px; }
+    }
+
+    /* Large phone / small tablet */
+    @media (max-width: 720px) {
+      section { padding: 52px 0; }
+      header.hero { padding: 72px 16px 56px; }
+      .hero h1 { font-size: clamp(30px, 7vw, 52px); line-height: 1.1; }
+      .hero .tagline { margin-bottom: 24px; font-size: 15px; }
+      .hero .eyebrow { font-size: 10px; padding: 4px 12px; margin-bottom: 14px; }
+      .section-head { margin-bottom: 36px; }
+      .section-head h2 { font-size: clamp(22px, 3.5vw, 30px); }
+      .section-head p { font-size: 14px; }
+      nav { padding: 12px 16px; gap: 12px; }
+      nav a { font-size: 12px; padding-bottom: 2px; }
+      .grid { grid-template-columns: 1fr; gap: 14px; }
+      .card { padding: 20px; border-radius: 12px; }
+      .card h3 { font-size: 16px; }
+      .card p { font-size: 13px; }
+      .card ul { font-size: 12px; }
+      .stats { grid-template-columns: repeat(2, 1fr); gap: 10px; }
+      .stat { padding: 18px 10px; }
+      .stat strong { font-size: 26px; }
+      .stat span { font-size: 10.5px; }
+      .shortcuts { grid-template-columns: 1fr; gap: 10px; }
+      .sc { padding: 10px 12px; font-size: 12.5px; }
+      .compare { font-size: 12px; }
+      .compare th, .compare td { padding: 8px 10px; }
+      .quickstart { padding: 16px; font-size: 12.5px; }
+      footer { padding: 40px 20px 56px; }
+    }
+
+    /* Phone */
     @media (max-width: 480px) {
-      .hero .cta-row { flex-direction: column; align-items: center; }
-      .btn { width: 100%; justify-content: center; }
-      .stats { grid-template-columns: 1fr; }
+      header.hero { padding: 60px 14px 48px; }
+      .hero h1 { font-size: clamp(26px, 6.5vw, 40px); }
+      .hero .tagline { font-size: 14px; margin-bottom: 20px; }
+      .hero .cta-row { flex-direction: column; align-items: stretch; gap: 10px; }
+      .btn { width: 100%; justify-content: center; padding: 12px 20px; font-size: 13px; }
+      .badge-row { gap: 8px; margin-top: 26px; }
+      .badge { font-size: 10px; padding: 5px 10px; }
+      section { padding: 44px 0; }
+      .section-head { margin-bottom: 28px; }
+      .section-head h2 { font-size: clamp(20px, 3vw, 26px); }
+      .section-head p { font-size: 13.5px; }
+      nav { padding: 10px 12px; gap: 8px; }
+      nav .logo { font-size: 13px; }
+      nav a { font-size: 11px; }
+      .grid { grid-template-columns: 1fr; gap: 12px; }
+      .card { padding: 18px 16px; }
+      .card h3 { font-size: 15px; }
+      .card p { font-size: 12.5px; }
+      .card ul { font-size: 11.5px; }
+      .card .chip { font-size: 9px; padding: 2px 8px; }
+      .stats { grid-template-columns: 1fr 1fr; gap: 10px; }
+      .stat { padding: 16px 8px; }
+      .stat strong { font-size: 22px; }
+      .stat span { font-size: 9.5px; letter-spacing: .08em; }
+      .shortcuts { grid-template-columns: 1fr; gap: 8px; }
+      .sc { padding: 9px 10px; font-size: 12px; gap: 8px; }
+      .sc kbd { min-width: 70px; font-size: 11px; padding: 2px 7px; }
+      .compare { font-size: 11px; }
+      .compare th, .compare td { padding: 6px 8px; }
+      .compare { display: block; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+      .compare thead, .compare tbody { min-width: 480px; }
+      .quickstart { padding: 14px 12px; font-size: 12px; }
+      footer { padding: 32px 16px 48px; font-size: 11.5px; }
+    }
+
+    /* Very small / tiny phone */
+    @media (max-width: 360px) {
+      header.hero { padding: 48px 12px 40px; }
+      .hero h1 { font-size: clamp(24px, 6vw, 32px); }
+      .hero .tagline { font-size: 13px; }
+      .hero .eyebrow { font-size: 9px; }
+      nav { padding: 8px 10px; gap: 6px; }
+      nav .logo { font-size: 12px; }
+      nav a { font-size: 10px; }
+      .grid { gap: 10px; }
+      .card { padding: 16px 12px; }
+      .stats { grid-template-columns: 1fr; gap: 8px; }
+      .stat strong { font-size: 20px; }
+      .badge-row { gap: 6px; }
+      .badge { font-size: 9px; padding: 4px 8px; }
+    }
+
+    /* Landscape phone */
+    @media (max-height: 500px) and (orientation: landscape) {
+      header.hero { padding: 40px 16px 32px; }
+      .hero h1 { font-size: clamp(24px, 5vw, 40px); }
+      section { padding: 36px 0; }
+      .ambient { display: none; }
+    }
+
+    /* Print */
+    @media print {
+      .ambient { display: none; }
+      nav { display: none; }
+      body { background: white; color: black; }
+      .card, .stat, .quickstart { border: 1px solid #ccc; box-shadow: none; }
+    }
+
+    /* Reduced motion */
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+      }
+      .ambient { display: none; }
     }
   </style>
 </head>
