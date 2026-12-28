@@ -35,18 +35,45 @@ The relay can also be started and stopped from inside the TUI with `/share`.
 
 `SANGUINE_WORKSPACE_DIR` overrides the state directory (default: `.sanguine` in the current directory). Tests use it to isolate every workspace file, lock, command catalog, and relay PID/start file.
 
+## Installation
+
+A pre-built binary can be installed in one step:
+
+```sh
+# Linux x64 / arm64, macOS arm64
+curl -fsSL https://github.com/buttercode101/sanguine/releases/latest/download/install.sh | sh
+```
+
+After installing, launch Sanguine with:
+
+```sh
+sanguine
+```
+
+Or build from source (see below).
+
 ### Building from source
 
-The project was built with Blood 0.0.23 and the compiler wrapper in `tools/blood-cc` (Termux clang targeting the host glibc sysroot):
+Blood 0.0.23 discovers the system Clang when `BLOOD_CC` is unset, so on a normal Linux x64/arm64 or macOS arm64 machine you need no extra toolchain:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-export BLOOD_CC=/root/work/sanguine/tools/blood-cc
 cd /root/work/sanguine
 blood check
 blood test
 blood build
 ```
+
+For special environments (Termux/PRoot on aarch64 with an Android-targeted Clang), set the wrapper explicitly:
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+export BLOOD_CC=/root/work/sanguine/tools/blood-cc
+cd /root/work/sanguine
+blood build
+```
+
+To cross-compile for a specific target, pass `--target <triple>` (e.g. `--target aarch64-linux-gnu`, `--target x86_64-linux-gnu`, `--target aarch64-apple-darwin`).
 
 ## Using the TUI
 
@@ -150,11 +177,14 @@ Dependencies from the Blood package registry: `tui`, `syntax`, `fuzzy`, and `htt
 
 ## Tests
 
+## Tests
+
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-export BLOOD_CC=/root/work/sanguine/tools/blood-cc
 cd /root/work/sanguine
 blood test
 ```
+
+In the Termux/PRoot sandbox (aarch64 with an Android-targeted Clang), set the wrapper as well: `export BLOOD_CC=/root/work/sanguine/tools/blood-cc`.
 
 The suite includes 166 tests covering intent planning and local assistant replies, note/task lifecycle and tombstones, editor boundaries and UTF-8 editing, word navigation/find/goto/line operations, file/shell/HTML operations, proc stat and relay process identity parsing, workspace store round-trips, pair-code validation/migration, CAS conflicts, three-way merge cases, corrupt-file recovery and archive preservation, archival-failure aborts, workspace generation identity, in-process HTTP relay gating/redaction/limits/write conflicts, and headless TUI rendering, palette, history, buffer cycling, undo/redo, and persistence flows. Every filesystem test runs in its own `TempDir` with `SANGUINE_WORKSPACE_DIR` overridden, so the suite never touches the repository workspace.

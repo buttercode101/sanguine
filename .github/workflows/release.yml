@@ -1,0 +1,41 @@
+name: Release
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux-x64
+            artifact: sanguine-linux-x86_64
+          - os: ubuntu-24.04-arm64
+            target: linux-arm64
+            artifact: sanguine-linux-arm64
+          - os: macos-15
+            target: macos-arm64
+            artifact: sanguine-macos-arm64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> $GITHUB_PATH
+
+      - name: Build
+        run: |
+          blood build --target ${{ matrix.target }} --release
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ./sanguine
