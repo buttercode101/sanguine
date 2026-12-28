@@ -5,6 +5,9 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     name: Build ${{ matrix.target }}
@@ -40,3 +43,40 @@ jobs:
         with:
           name: ${{ matrix.artifact }}
           path: ./sanguine
+
+  release:
+    name: Publish latest release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Arrange release assets
+        run: |
+          cd dist
+          for dir in */; do
+            name="${dir%/}"
+            mv "$dir/sanguine" "./$name"
+            rmdir "$dir"
+          done
+          cd ..
+          sha256sum dist/sanguine-* > dist/checksums.txt
+          cat dist/checksums.txt
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Latest
+          make_latest: true
+          files: |
+            dist/sanguine-linux-x86_64
+            dist/sanguine-linux-arm64
+            dist/sanguine-macos-arm64
+            dist/checksums.txt
+            install.sh

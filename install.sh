@@ -71,4 +71,4 @@ case ":$PATH:" in
 esac
 
 echo "Run: ${BIN_NAME}"
-${BIN_NAME} --version
+"${install_dir}/${BIN_NAME}" --version
