@@ -119,6 +119,7 @@ fn sync_data(s: AppState) -> WorkspaceData {
         history: s.history.clone(),
         version: WORKSPACE_VERSION,
         revision: s.data.revision,
+        workspace_id: s.data.workspace_id.clone(),
     }
 }
 
@@ -334,14 +335,22 @@ fn save_active(mut s: AppState) needs { std.sys.Fs, std.sys.Env } {
     let text = s.buffers[idx].text.clone()
     // Surface external-modification conflict if the file changed since open.
     let current_fingerprint = file_fingerprint(path)
-    if fingerprint.len() > 0u64 && current_fingerprint.len() > 0u64 && fingerprint != current_fingerprint {
-        set_status(mut s, "File modified externally since open.", false)
-        return
+    if fingerprint.len() > 0u64 {
+        // We had a fingerprint at open; now require the file to still exist and match.
+        if current_fingerprint.len() == 0u64 {
+            set_status(mut s, "File is missing or unreadable on disk.", false)
+            return
+        }
+        if fingerprint != current_fingerprint {
+            set_status(mut s, "File modified externally since open.", false)
+            return
+        }
     }
     let saved = save_file(path, text)
     if saved.ok {
         s.buffers[idx].saved_text = s.buffers[idx].text.clone()
         s.buffers[idx].dirty = false
+        s.buffers[idx].fingerprint = file_fingerprint(path)
         set_status(mut s, saved.message, true)
         if !persist(mut s) {
             set_status(mut s, "File saved, but session persistence failed.", false)
