@@ -532,7 +532,7 @@ fn execute_shell(mut s: AppState, raw: str) needs { std.sys.Fs, std.sys.Process,
     }
 }
 
-fn toggle_relay(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+fn toggle_relay(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env } {
     if s.relay_running {
         // Reflect the real stop result: never claim a false success.
         let stopped = stop_relay(s.relay_pid)
@@ -829,7 +829,7 @@ fn close_palette(mut s: AppState) {
     s.palette_selected = 0u64
 }
 
-fn apply_palette_selection(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+fn apply_palette_selection(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env } {
     if s.palette_results.len() == 0 || s.palette_selected >= s.palette_results.len() {
         close_palette(mut s)
         return
@@ -852,7 +852,7 @@ fn apply_palette_selection(mut s: AppState) needs { std.sys.Fs, std.sys.Process,
     }
 }
 
-fn handle_palette_key(mut s: AppState, code: u32, mods: u8, kind: u8) -> tui.Action needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+fn handle_palette_key(mut s: AppState, code: u32, mods: u8, kind: u8) -> tui.Action needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env } {
     if code == terminal.KEY_ESCAPE {
         close_palette(mut s)
         return .Redraw
@@ -886,7 +886,7 @@ fn handle_palette_key(mut s: AppState, code: u32, mods: u8, kind: u8) -> tui.Act
 }
 
 /// Executes one command-bar entry: slash command, natural-language phrase, or shell command.
-pub fn handle_command(mut s: AppState, raw: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+pub fn handle_command(mut s: AppState, raw: str) needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env } {
     let text = raw.trim().clone()
     if text.len() > 0 { remember_history(mut s, text.clone()) }
     let intent = plan(text)
@@ -956,7 +956,7 @@ pub fn handle_command(mut s: AppState, raw: str) needs { std.sys.Fs, std.sys.Pro
     }
 }
 
-fn submit(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+fn submit(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env } {
     let raw = s.input.text()
     s.input.clear()
     s.history_pos = Option<u64>.None
@@ -1106,7 +1106,7 @@ fn handle_editor_key(mut s: AppState, code: u32, mods: u8) -> tui.Action {
     .None
 }
 
-fn handle_key(mut s: AppState, code: u32, mods: u8, kind: u8) -> tui.Action needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+fn handle_key(mut s: AppState, code: u32, mods: u8, kind: u8) -> tui.Action needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env } {
     if kind == terminal.KEY_RELEASE { return .None }
     if s.palette_open {
         return handle_palette_key(mut s, code, mods, kind)
@@ -1216,7 +1216,7 @@ fn handle_key(mut s: AppState, code: u32, mods: u8, kind: u8) -> tui.Action need
 }
 
 /// Public event entry point used by `tui.run` and by headless tests.
-pub fn on_event(mut s: AppState, ev: terminal.Event, rx: [u8]) -> tui.Action needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+pub fn on_event(mut s: AppState, ev: terminal.Event, rx: [u8]) -> tui.Action needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env } {
     match ev {
         terminal.Event.Key { code, mods, kind, .. } => handle_key(mut s, code, mods, kind),
         terminal.Event.Paste { span } => {

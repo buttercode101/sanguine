@@ -398,6 +398,10 @@ pub fn relay_pid_path() -> str needs { std.sys.Env } {
     "${workspace_dir()}/relay.pid"
 }
 
+pub fn relay_session_path() -> str needs { std.sys.Env } {
+    "${workspace_dir()}/relay.session"
+}
+
 /// Path to the relay kernel-start-time identity file, honoring `$SANGUINE_WORKSPACE_DIR`.
 /// Recording start time guarantees PID reuse can never trick Sanguine into killing an
 /// unrelated process that happened to recycle a stale relay PID.
@@ -432,7 +436,7 @@ pub fn process_alive(pid: u64) -> bool needs { std.sys.Process } {
 }
 
 /// Starts the detached HTTP relay child process and records its PID. Returns (ok, pid, detail).
-pub fn start_relay(port: u16) -> (bool, u64, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+pub fn start_relay(port: u16) -> (bool, u64, str) needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env } {
     let dir = workspace_dir()
     let made = try {
         std.sys.Fs.make_dir_all(dir)?
@@ -461,6 +465,19 @@ pub fn start_relay(port: u16) -> (bool, u64, str) needs { std.sys.Fs, std.sys.Pr
         let _ = run_shell("kill ${pid} 2>/dev/null || true", ".")
         let _ = remove_quiet(pid_file)
         return (false, 0u64, "Relay started but its process identity could not be recorded; stopped it safely.".clone())
+    }
+    // Mint a short-lived session token for cookie-based relay auth. The token is written
+    // next to the PID/identity files so cookie auth can validate it without keeping any
+    // in-memory state.
+    let got: Option<Vec<u8>> = try { Option.Some(std.sys.Random.bytes(8u64)?) } catch { _ => Option.None }
+    let session_token = match got {
+        .Some(bytes) => {
+            if bytes.len() != 8u64 { "".clone() } else { random_hex(bytes) }
+        },
+        .None => "".clone(),
+    };
+    if session_token.len() > 0u64 {
+        let _ = try { std.sys.Fs.write_atomic(relay_session_path(), session_token)?; true } catch { _ => false }
     }
     (true, pid, "Relay listening on http://127.0.0.1:${port} (pair-gated).".clone())
 }

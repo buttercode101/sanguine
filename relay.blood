@@ -107,6 +107,38 @@ pub fn query_value(query: str, key: str) -> str {
     "".clone()
 }
 
+/// Extracts one cookie value from a raw `Cookie:` header value.
+fn cookie_value(cookie_header: str, key: str) -> str {
+    let bs: [u8] = cookie_header
+    let start = 0u64
+    while start <= bs.len() {
+        let end = start
+        while end < bs.len() && bs[end] != ';' { end += 1u64 }
+        let pair = cookie_header[start..end]
+        // Trim leading spaces/tab after a semicolon.
+        let pbs: [u8] = pair
+        let eq = 0u64
+        while eq < pbs.len() && pbs[eq] == ' ' { eq += 1u64 }
+        let pair2 = pair[eq..]
+        let pbs2: [u8] = pair2
+        let eq2 = 0u64
+        while eq2 < pbs2.len() && pbs2[eq2] != '=' { eq2 += 1u64 }
+        if eq2 < pbs2.len() && pair2[0..eq2] == key {
+            return pair2[eq2 + 1u64..].clone()
+        }
+        if end >= bs.len() { break }
+        start = end + 1u64
+    }
+    "".clone()
+}
+
+/// Returns the current relay session token persisted at `${workspace_dir}/relay.session`,
+/// or "" when the relay has not started a session (fail closed: cookie auth without a
+/// session token never succeeds).
+fn relay_session_token() -> str needs { std.sys.Fs, std.sys.Env } {
+    try { std.sys.Fs.read_text(relay_session_path())? } catch { _ => "" }
+}
+
 fn token_matches(token: str, expected: str) -> bool {
     // Canonicalize both sides so compact, lowercase, or space-separated pair codes work the
     // same way as the canonical displayed form.
@@ -234,12 +266,19 @@ layer RelayApp: http.App needs { std.sys.Fs, std.sys.Env } {
         let query_text = std.text.from_utf8_lossy(query_bytes)
         let query_token = query_value(query_text, "pair")
         let token = if header_token.len() > 0 { header_token } else { query_token }
+        let cookie_header = req.header("Cookie") ?? ""
+        let session_token = relay_session_token()
+        let cookie_session = cookie_value(cookie_header, "sanguine-session")
+        let cookie_authed = session_token.len() > 0 && cookie_session == session_token
         let data = load_workspace()
         let expected = workspace_pair_code(data)
         // Fail closed: without a strong stored pair token the deterministic fallback
         // must never grant access, even if the visitor submits the derived value.
+        // Cookie auth accepts the session token minted at relay start (double-submit CSRF
+        // token); pair-code auth accepts ?pair= or X-Sanguine-Pair.
         let strong = is_strong_pair_code(data.pair_code)
-        let authed = strong && token_matches(token, expected)
+        let pair_authed = strong && token_matches(token, expected)
+        let authed = pair_authed || cookie_authed
         match req.route_id {
             0u32 => {
                 if !authed {
@@ -253,7 +292,12 @@ layer RelayApp: http.App needs { std.sys.Fs, std.sys.Env } {
                     ""
                 }
                 let page = relay_html(data, data.active_file, active_text, walk_files(), expected)
-                harden(http.Response.text(200u16, page).with_content_type("text/html; charset=utf-8"))
+                let html_resp = http.Response.text(200u16, page).with_content_type("text/html; charset=utf-8")
+                if session_token.len() > 0u64 {
+                    harden(html_resp.with_header("Set-Cookie", "sanguine-session=${session_token}; HttpOnly; SameSite=Strict; Max-Age=300"))
+                } else {
+                    harden(html_resp)
+                }
             },
             1u32 => {
                 if !authed {
@@ -288,6 +332,15 @@ layer RelayApp: http.App needs { std.sys.Fs, std.sys.Env } {
             6u32 => {
                 if !authed {
                     return harden(unauthorized_json())
+                }
+                // Double-submit CSRF for cookie-only sessions: pair-code auth does not need
+                // a CSRF header because pair codes are never browser-stored, while cookie
+                // auth can be replayed cross-site.
+                if cookie_authed && !pair_authed {
+                    let csrf = req.header("X-Csrf-Token") ?? ""
+                    if csrf.len() == 0 || csrf != session_token {
+                        return harden(http.Response.text(403u16, "{\"error\":\"csrf token required\",\"hint\":\"send X-Csrf-Token matching the sanguine-session cookie\"}").with_content_type("application/json; charset=utf-8"))
+                    }
                 }
                 // Request body size limit (Finding 5).
                 // Check declared size before buffering the full body: fail fast for oversized uploads.
