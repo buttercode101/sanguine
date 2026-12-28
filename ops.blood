@@ -70,6 +70,11 @@ pub fn save_file(path: str, text: str) -> FileSave needs { std.sys.Fs } {
     if path.len() == 0 {
         return FileSave { ok: false, message: "No file selected to save." }
     }
+    // Keep the write path consistent with the bounded read path: never save a buffer that
+    // Sanguine would refuse to reopen.
+    if text.len() > MAX_FILE_BYTES {
+        return FileSave { ok: false, message: "Refusing to save $path: exceeds the 2 MiB editor limit." }
+    }
     let parent = std.path.parent(path) ?? "."
     let saved = try {
         if parent.len() > 0 && parent != "." && parent != "/" {
@@ -193,11 +198,15 @@ fn relay_style(mut out: str) {
     std.text.push(mut out, "<style>:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;background:#070a10;color:#e8edf5;font:15px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}header{padding:22px 28px;background:#0e1422;border-bottom:1px solid #24304a;display:flex;gap:16px;align-items:center;flex-wrap:wrap}h1{margin:0;font-size:20px;letter-spacing:.1em;color:#ff5d6c}.live{color:#7ee787;border:1px solid #2e5b3f;background:#0d2416;border-radius:999px;padding:2px 10px;font-size:12px}.pair{margin-left:auto;color:#ffd166;border:1px solid #4b3d1f;border-radius:8px;padding:4px 10px}main{max-width:1000px;margin:0 auto;padding:22px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}.card{background:#0e1422;border:1px solid #24304a;border-radius:14px;padding:16px 18px;margin:14px 0}.stat strong{display:block;font-size:24px;color:#8ab4ff}.stat span{color:#8d99af;font-size:12px;text-transform:uppercase;letter-spacing:.08em}.row{display:flex;gap:8px;align-items:baseline;padding:4px 0}.tag{color:#ffd166}.done{color:#6b768a;text-decoration:line-through}.note{color:#e8edf5}.muted{color:#8d99af}.badge{font-size:11px;border-radius:5px;padding:1px 6px;background:#1a2438;color:#8ab4ff}pre{margin:0;background:#080c14;border:1px solid #1d2940;border-radius:10px;padding:14px;overflow:auto;max-height:440px;white-space:pre;color:#cfd9e8}code{color:#8ab4ff}a{color:#8ab4ff;text-decoration:none}input{background:#080c14;border:1px solid #2a3854;color:#e8edf5;border-radius:8px;padding:10px 12px;font:inherit}button{background:#ff5d6c;color:#12060a;border:0;border-radius:8px;padding:10px 16px;font:inherit;font-weight:700;cursor:pointer}.error{color:#ff7b86}.rowline{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}.filelist{columns:2;column-gap:28px}.filelist div{break-inside:avoid;color:#b7c4d8}footer{color:#73809a;padding:22px 28px;text-align:center}.workspace-list{display:flex;flex-direction:column;gap:4px}.workspace-item{padding:6px 10px;border-radius:8px;background:#080c14;border:1px solid #1d2940;font-size:13px;display:flex;justify-content:space-between}.workspace-item .dir{color:#ff5d6c;font-weight:700}.workspace-item .file{color:#8ab4ff}.header-links{display:flex;gap:14px;margin-left:14px}.header-links a{font-size:13px}</style>")
 }
 
-fn relay_head(mut out: str, title: str) {
+fn relay_head_open(mut out: str, title: str) {
     std.text.push(mut out, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>")
     std.text.push(mut out, title)
     std.text.push(mut out, "</title>")
     relay_style(mut out)
+}
+
+fn relay_head(mut out: str, title: str) {
+    relay_head_open(mut out, title)
     std.text.push(mut out, "</head><body>")
 }
 
@@ -218,11 +227,11 @@ pub fn relay_unlock_html(wrong: bool) -> str {
 /// URL so the dashboard stays unlocked while the user watches notes, tasks, and the active file.
 pub fn relay_html(data: WorkspaceData, active_file: str, active_text: str, files: Vec<str>, pair_code: str) -> str {
     let out = std.text.with_capacity(8192)
-    relay_head(mut out, "Sanguine Relay")
+    relay_head_open(mut out, "Sanguine Relay")
+    // The refresh directive must live in <head> to be valid HTML.
     std.text.push(mut out, "<meta http-equiv=\"refresh\" content=\"3;url=/?pair=")
     push_html_escaped(mut out, pair_code)
-    std.text.push(mut out, "\">")
-    std.text.push(mut out, "</head><body><header><h1>SANGUINE RELAY</h1><span class=\"live\">● LIVE</span><span class=\"muted\">auto-refresh · 3s</span><span class=\"pair\">pair ")
+    std.text.push(mut out, "\"></head><body><header><h1>SANGUINE RELAY</h1><span class=\"live\">● LIVE</span><span class=\"muted\">auto-refresh · 3s</span><span class=\"pair\">pair ")
     push_html_escaped(mut out, pair_code)
     std.text.push(mut out, "</span></header><main>")
 
@@ -417,8 +426,13 @@ pub fn start_relay(port: u16) -> (bool, u64, str) needs { std.sys.Fs, std.sys.Pr
         let _ = remove_quiet(pid_file)
         return (false, 0u64, "Relay exited immediately (port ${port} may be busy).".clone())
     }
-    // Record kernel start time so a recycled PID can never be mistaken for our relay.
-    let _ = record_relay_identity(pid)
+    // Record kernel start time so a recycled PID can never be mistaken for our relay. If the
+    // identity cannot be recorded, stop the new child rather than leaving an unmanageable relay.
+    if !record_relay_identity(pid) {
+        let _ = run_shell("kill ${pid} 2>/dev/null || true", ".")
+        let _ = remove_quiet(pid_file)
+        return (false, 0u64, "Relay started but its process identity could not be recorded; stopped it safely.".clone())
+    }
     (true, pid, "Relay listening on http://127.0.0.1:${port} (pair-gated).".clone())
 }
 

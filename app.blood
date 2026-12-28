@@ -892,15 +892,18 @@ pub fn handle_command(mut s: AppState, raw: str) needs { std.sys.Fs, std.sys.Pro
         },
         .Share => toggle_relay(mut s),
         .Pair => {
-            let given = intent.arg.trim().upper()
-            if given.len() == 0 {
+            let given_raw = intent.arg.trim()
+            if given_raw.len() == 0 {
                 set_mode(mut s, .Relay)
                 set_status(mut s, "Relay pair code is ${s.pair_code}.", true)
-            } else if given == s.pair_code {
-                set_mode(mut s, .Relay)
-                set_status(mut s, "Pair code verified: ${s.pair_code}", true)
             } else {
-                set_status(mut s, "Pair code mismatch. This workspace expects ${s.pair_code}.", false)
+                let given = normalize_pair_code(given_raw)
+                if given == s.pair_code {
+                    set_mode(mut s, .Relay)
+                    set_status(mut s, "Pair code verified: ${s.pair_code}", true)
+                } else {
+                    set_status(mut s, "Pair code mismatch. This workspace expects ${s.pair_code}.", false)
+                }
             }
         },
         .Theme => {

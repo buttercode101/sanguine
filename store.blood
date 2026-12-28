@@ -406,21 +406,22 @@ pub fn workspace_health() -> WorkspaceHealth needs { std.sys.Fs, std.sys.Env } {
     load_workspace_report().health
 }
 
-/// Copies a corrupt workspace file next to itself as `<path>.corrupt[.N]` so evidence is
-/// preserved before a repair or explicit reset overwrites the working copy.
+/// Copies a corrupt workspace regular file next to itself as `<path>.corrupt[.N]` so evidence
+/// is preserved before a repair or explicit reset overwrites the working copy. Uses an
+/// OS-level copy instead of loading the whole (possibly gigantic or non-regular) file into
+/// memory, so archiving corrupt input cannot exhaust the process.
 fn preserve_corrupt_copy(path: str) needs { std.sys.Fs } {
     if !exists_quiet(path) { return }
-    let bytes = try { std.sys.Fs.read(path)? } catch { _ => return }
-    let candidate = "${path}.corrupt"
-    if !exists_quiet(candidate) {
-        let _ = try { std.sys.Fs.write_atomic(candidate, bytes)?; true } catch { _ => false }
-        return
-    }
-    let n = 1u64
+    let meta = try { std.sys.Fs.lstat(path)? } catch { _ => return }
+    if !(meta.kind is .File) { return }
+    let n = 0u64
     while n <= 1000u64 {
-        let next = "${path}.corrupt.${n}"
-        if !exists_quiet(next) {
-            let _ = try { std.sys.Fs.write_atomic(next, bytes)?; true } catch { _ => false }
+        let candidate = if n == 0u64 { "${path}.corrupt" } else { "${path}.corrupt.${n}" }
+        if !exists_quiet(candidate) {
+            let copied = try { std.sys.Fs.copy_file(path, candidate)?; true } catch { _ => false }
+            if !copied {
+                let _ = try { std.sys.Fs.remove(candidate)?; true } catch { _ => false }
+            }
             return
         }
         n += 1u64
@@ -454,11 +455,11 @@ fn save_workspace_unlocked(base: str, data: WorkspaceData) -> SaveOutcome needs 
     // Write-side size guard: the encoded workspace must not exceed the byte limit.
     if body.len() > MAX_WORKSPACE_BYTES { return SaveOutcome.Failed }
     let primary_ok = try { std.sys.Fs.write_atomic(primary_path(base), body)?; true } catch { _ => false }
+    // If the primary cannot be written, leave the backup at its previous revision as well:
+    // never let the backup advance past a primary that could not be committed.
+    if !primary_ok { return SaveOutcome.Failed }
     let backup_ok = try { std.sys.Fs.write_atomic(backup_path(base), body)?; true } catch { _ => false }
-    if primary_ok && backup_ok { SaveOutcome.Both }
-    else if primary_ok { SaveOutcome.PrimaryOnly }
-    else if backup_ok { SaveOutcome.BackupOnly }
-    else { SaveOutcome.Failed }
+    if backup_ok { SaveOutcome.Both } else { SaveOutcome.PrimaryOnly }
 }
 
 /// Persist the workspace under the cross-process workspace lock.

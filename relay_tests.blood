@@ -172,6 +172,12 @@ test "relay write endpoint validates input and appends notes and tasks atomicall
         assert unknown.status == 400
         assert body_text(unknown).contains("unknown action")
 
+        // Unknown action must be rejected for the action itself, even when text is
+        // present, so clients get a consistent action error, not a text error.
+        let unknown_text = json_post(auth, "{\"action\":\"bogus\",\"text\":\"some text\"}")
+        assert unknown_text.status == 400
+        assert body_text(unknown_text).contains("unknown action")
+
         let empty = json_post(auth, "{\"action\":\"note\",\"text\":\"\"}")
         assert empty.status == 400
         assert body_text(empty).contains("note text required")
@@ -358,4 +364,25 @@ test "relay unlock page escapes and hides the pair code" {
     assert page.contains("action=\"/\"")
     let wrong = relay_unlock_html(true)
     assert wrong.contains("did not match")
+}
+
+test "relay html meta refresh tag is in head before body" {
+    let notes = Vec.new<Note>()
+    let data = WorkspaceData {
+        notes,
+        active_file: "main.blood".clone(),
+        theme_light: false,
+        pair_code: "SANG-ABCD-1234-EF01".clone(),
+        open_files: Vec.new(),
+        history: Vec.new(),
+        version: WORKSPACE_VERSION,
+        revision: 0u32,
+    }
+    let files = Vec.new<str>()
+    let html = relay_html(data, "main.blood", "text", files, "SANG-4242")
+    let body_start = std.text.find(html, "</head><body>") ?? 0u64
+    let meta_start = std.text.find(html, "<meta http-equiv=\"refresh\"") ?? 0u64
+    assert meta_start > 0u64
+    assert body_start > 0u64
+    assert meta_start < body_start
 }

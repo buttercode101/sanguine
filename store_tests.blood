@@ -800,3 +800,22 @@ test "pair code normalization handles compact, prefixed, and degenerate inputs" 
     assert !is_strong_pair_code("SANG-ABCD-1234-EF0")
     assert !is_strong_pair_code("SANG-ABCD-1234-EF012")
 }
+
+test "save_file rejects text larger than the 2 MiB editor limit" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let t = std.test.TempDir.with_prefix("sanguine-file-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let path = std.path.join(t.path(), "big.txt")
+        let big = std.text.with_capacity(MAX_FILE_BYTES + 1u64)
+        let chunk = "x"
+        let i = 0u64
+        while i < MAX_FILE_BYTES + 1u64 {
+            std.text.push(mut big, chunk)
+            i += 1u64
+        }
+        std.sys.Fs.write_atomic(path, big)?
+        let saved = save_file(path, big)
+        assert !saved.ok
+        assert saved.message.contains("exceeds the 2 MiB editor limit")
+    }
+}
