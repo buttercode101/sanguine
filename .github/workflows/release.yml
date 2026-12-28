@@ -29,6 +29,7 @@ jobs:
         run: |
           curl -fsSL https://blood-lang.org/install.sh | sh
           echo "$HOME/.blood/bin" >> $GITHUB_PATH
+          blood pkg update
 
       - name: Build
         run: |
