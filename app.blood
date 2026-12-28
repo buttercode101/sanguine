@@ -114,24 +114,47 @@ fn sync_data(s: AppState) -> WorkspaceData {
         open_files,
         history: s.history.clone(),
         version: WORKSPACE_VERSION,
-        revision: 0u32,
+        revision: s.data.revision,
     }
 }
 
-fn persist(s: AppState) -> bool needs { std.sys.Fs } {
-    save_succeeded(save_workspace(sync_data(s)))
+/// Persist the state through the revision compare-and-swap path. On success the in-memory
+/// revision advances to match the new on-disk revision. If a concurrent modification is
+/// detected (relay or another writer advanced the disk revision) we attempt a merge and a
+/// single retry; if that also fails we return false so the caller knows the save did not go
+/// through.
+fn persist(mut s: AppState) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let out = save_workspace_cas(sync_data(s), s.data.revision)
+    if save_succeeded(out) {
+        s.data.revision = s.data.revision + 1u32
+        return true
+    }
+    if out is SaveOutcome.Conflict {
+        // A concurrent writer (e.g. the relay) advanced the disk revision. Merge the disk
+        // state into memory and retry once against the new revision so neither side's changes
+        // are lost.
+        let disk = load_workspace()
+        s.data.notes = merge_notes(s.data.notes, disk.notes)
+        s.data.revision = disk.revision
+        let retry = save_workspace_cas(sync_data(s), s.data.revision)
+        if save_succeeded(retry) {
+            s.data.revision = s.data.revision + 1u32
+            return true
+        }
+    }
+    false
 }
 
 /// Propagate persist result to the user; override any previous status if persistence fails.
-fn persist_check(mut s: AppState) needs { std.sys.Fs } {
-    if !persist(s) {
+fn persist_check(mut s: AppState) needs { std.sys.Fs, std.sys.Env } {
+    if !persist(mut s) {
         set_status(mut s, "Persistence failed.", false)
     }
 }
 
 /// Builds the initial application state from disk: cwd, sidebar files, persisted notes, open
 /// buffers/session, command history, and whether a relay child is still alive.
-pub fn new_state() -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+pub fn new_state() -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env } {
     let pwd = run_shell("pwd", ".")
     let cwd = if pwd.ok && pwd.output.trim().len() > 0 { pwd.output.trim().clone() } else { ".".clone() }
     let data = ensure_workspace()
@@ -230,12 +253,12 @@ fn set_status(mut s: AppState, message: str, ok: bool) {
     s.status_ok = ok
 }
 
-fn refresh_files(mut s: AppState) needs { std.sys.Fs } {
+fn refresh_files(mut s: AppState) needs { std.sys.Fs, std.sys.Env } {
     s.files = list_dir(".")
     s.all_files = walk_files()
 }
 
-fn open_path(mut s: AppState, raw: str) needs { std.sys.Fs } {
+fn open_path(mut s: AppState, raw: str) needs { std.sys.Fs, std.sys.Env } {
     let path = raw.trim().clone()
     if path.len() == 0 {
         set_status(mut s, "Usage: /open <path>", false)
@@ -263,7 +286,7 @@ fn open_path(mut s: AppState, raw: str) needs { std.sys.Fs } {
     persist_check(mut s)
 }
 
-fn new_path(mut s: AppState, raw: str) needs { std.sys.Fs } {
+fn new_path(mut s: AppState, raw: str) needs { std.sys.Fs, std.sys.Env } {
     let path = raw.trim().clone()
     if path.len() == 0 {
         set_status(mut s, "Usage: /new <path>", false)
@@ -284,7 +307,7 @@ fn new_path(mut s: AppState, raw: str) needs { std.sys.Fs } {
     if s.status_ok { set_status(mut s, "Ready to edit $path", true) }
 }
 
-fn save_active(mut s: AppState) needs { std.sys.Fs } {
+fn save_active(mut s: AppState) needs { std.sys.Fs, std.sys.Env } {
     if s.buffers.len() == 0 || s.active >= s.buffers.len() {
         set_status(mut s, "No file open. Use /open <path> or /new <path>.", false)
         return
@@ -297,7 +320,7 @@ fn save_active(mut s: AppState) needs { std.sys.Fs } {
         s.buffers[idx].saved_text = s.buffers[idx].text.clone()
         s.buffers[idx].dirty = false
         set_status(mut s, saved.message, true)
-        if !persist(s) {
+        if !persist(mut s) {
             set_status(mut s, "File saved, but session persistence failed.", false)
         }
     } else {
@@ -305,7 +328,7 @@ fn save_active(mut s: AppState) needs { std.sys.Fs } {
     }
 }
 
-fn close_active(mut s: AppState, force: bool) needs { std.sys.Fs } {
+fn close_active(mut s: AppState, force: bool) needs { std.sys.Fs, std.sys.Env } {
     if s.buffers.len() == 0 || s.active >= s.buffers.len() {
         set_status(mut s, "No open buffer to close.", false)
         return
@@ -345,7 +368,7 @@ fn close_active(mut s: AppState, force: bool) needs { std.sys.Fs } {
     persist_check(mut s)
 }
 
-fn switch_to_buffer(mut s: AppState, idx: u64) needs { std.sys.Fs } {
+fn switch_to_buffer(mut s: AppState, idx: u64) needs { std.sys.Fs, std.sys.Env } {
     if idx >= s.buffers.len() { return }
     s.active = idx
     s.mode = .Editor
@@ -354,7 +377,7 @@ fn switch_to_buffer(mut s: AppState, idx: u64) needs { std.sys.Fs } {
     persist_check(mut s)
 }
 
-fn cycle_buffer(mut s: AppState, delta: i64) needs { std.sys.Fs } {
+fn cycle_buffer(mut s: AppState, delta: i64) needs { std.sys.Fs, std.sys.Env } {
     let n = s.buffers.len()
     if n <= 1u64 { return }
     let next = if delta < 0i64 {
@@ -451,7 +474,7 @@ fn push_record(mut s: AppState, move record: CommandRecord) {
     s.terminal_log.push(record)
 }
 
-fn execute_shell(mut s: AppState, raw: str) needs { std.sys.Fs, std.sys.Process } {
+fn execute_shell(mut s: AppState, raw: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let command = raw.trim().clone()
     if command.len() == 0 {
         set_status(mut s, "Usage: !<command> or /term <command>", false)
@@ -477,7 +500,7 @@ fn execute_shell(mut s: AppState, raw: str) needs { std.sys.Fs, std.sys.Process 
     }
 }
 
-fn toggle_relay(mut s: AppState) needs { std.sys.Fs, std.sys.Process } {
+fn toggle_relay(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if s.relay_running {
         let _ = stop_relay(s.relay_pid)
         s.relay_running = false
@@ -496,7 +519,7 @@ fn toggle_relay(mut s: AppState) needs { std.sys.Fs, std.sys.Process } {
     }
 }
 
-fn add_note(mut s: AppState, text: str, task: bool) needs { std.sys.Fs } {
+fn add_note(mut s: AppState, text: str, task: bool) needs { std.sys.Fs, std.sys.Env } {
     let body = text.trim().clone()
     if body.len() == 0 {
         set_status(mut s, "Usage: /note <text> or /todo <text>", false)
@@ -512,7 +535,7 @@ fn add_note(mut s: AppState, text: str, task: bool) needs { std.sys.Fs } {
     }
     let id = next_note_id(s.data.notes)
     s.data.notes.push(Note { id, text: body, done: false, task })
-    if !persist(s) {
+    if !persist(mut s) {
         set_mode(mut s, .Notes)
         set_status(mut s, "Note #$id added in memory, but persistence failed.", false)
         return
@@ -525,7 +548,7 @@ fn add_note(mut s: AppState, text: str, task: bool) needs { std.sys.Fs } {
     }
 }
 
-fn complete_task(mut s: AppState, raw: str) needs { std.sys.Fs } {
+fn complete_task(mut s: AppState, raw: str) needs { std.sys.Fs, std.sys.Env } {
     let arg = raw.trim()
     if arg.len() == 0 {
         set_mode(mut s, .Notes)
@@ -536,7 +559,7 @@ fn complete_task(mut s: AppState, raw: str) needs { std.sys.Fs } {
         .Some(id) => {
             let changed = toggle_note(mut s.data.notes, id)
             if changed {
-                if !persist(s) {
+                if !persist(mut s) {
                     set_mode(mut s, .Notes)
                     set_status(mut s, "Toggled #$id in memory, but persistence failed.", false)
                     return
@@ -681,7 +704,7 @@ fn history_next(mut s: AppState) -> bool {
     true
 }
 
-fn open_palette(mut s: AppState, initial: str) needs { std.sys.Fs } {
+fn open_palette(mut s: AppState, initial: str) needs { std.sys.Fs, std.sys.Env } {
     s.all_files = walk_files()
     let labels = Vec.with_capacity<str>(s.all_files.len() + 24u64)
     let queries = Vec.with_capacity<str>(s.all_files.len() + 24u64)
@@ -732,7 +755,7 @@ fn close_palette(mut s: AppState) {
     s.palette_selected = 0u64
 }
 
-fn apply_palette_selection(mut s: AppState) needs { std.sys.Fs, std.sys.Process } {
+fn apply_palette_selection(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if s.palette_results.len() == 0 || s.palette_selected >= s.palette_results.len() {
         close_palette(mut s)
         return
@@ -755,7 +778,7 @@ fn apply_palette_selection(mut s: AppState) needs { std.sys.Fs, std.sys.Process 
     }
 }
 
-fn handle_palette_key(mut s: AppState, code: u32, mods: u8, kind: u8) -> tui.Action needs { std.sys.Fs, std.sys.Process } {
+fn handle_palette_key(mut s: AppState, code: u32, mods: u8, kind: u8) -> tui.Action needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if code == terminal.KEY_ESCAPE {
         close_palette(mut s)
         return .Redraw
@@ -789,7 +812,7 @@ fn handle_palette_key(mut s: AppState, code: u32, mods: u8, kind: u8) -> tui.Act
 }
 
 /// Executes one command-bar entry: slash command, natural-language phrase, or shell command.
-pub fn handle_command(mut s: AppState, raw: str) needs { std.sys.Fs, std.sys.Process } {
+pub fn handle_command(mut s: AppState, raw: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let text = raw.trim().clone()
     if text.len() > 0 { remember_history(mut s, text.clone()) }
     let intent = plan(text)
@@ -855,7 +878,7 @@ pub fn handle_command(mut s: AppState, raw: str) needs { std.sys.Fs, std.sys.Pro
     }
 }
 
-fn submit(mut s: AppState) needs { std.sys.Fs, std.sys.Process } {
+fn submit(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let raw = s.input.text()
     s.input.clear()
     s.history_pos = Option<u64>.None
@@ -1005,7 +1028,7 @@ fn handle_editor_key(mut s: AppState, code: u32, mods: u8) -> tui.Action {
     .None
 }
 
-fn handle_key(mut s: AppState, code: u32, mods: u8, kind: u8) -> tui.Action needs { std.sys.Fs, std.sys.Process } {
+fn handle_key(mut s: AppState, code: u32, mods: u8, kind: u8) -> tui.Action needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if kind == terminal.KEY_RELEASE { return .None }
     if s.palette_open {
         return handle_palette_key(mut s, code, mods, kind)
@@ -1115,7 +1138,7 @@ fn handle_key(mut s: AppState, code: u32, mods: u8, kind: u8) -> tui.Action need
 }
 
 /// Public event entry point used by `tui.run` and by headless tests.
-pub fn on_event(mut s: AppState, ev: terminal.Event, rx: [u8]) -> tui.Action needs { std.sys.Fs, std.sys.Process } {
+pub fn on_event(mut s: AppState, ev: terminal.Event, rx: [u8]) -> tui.Action needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     match ev {
         terminal.Event.Key { code, mods, kind, .. } => handle_key(mut s, code, mods, kind),
         terminal.Event.Paste { span } => {

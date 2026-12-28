@@ -1,5 +1,7 @@
 namespace sanguine
 
+pub const MAX_RELAY_BODY_BYTES: u64 = 65536u64
+
 /// A write request body for the relay's `/api/write.json` endpoint.
 @derive(std.Json, Eq, Show)
 pub struct WritePayload {
@@ -18,6 +20,21 @@ pub fn workspace_pair_code(data: WorkspaceData) -> str {
         derive_pair_code(data.active_file)
     } else {
         derive_pair_code("sanguine-workspace")
+    }
+}
+
+/// Copy of the workspace with the pair token blanked. Authenticated API responses must never
+/// echo the relay credential back (the client already proved knowledge of it).
+fn redact_pair_code(data: WorkspaceData) -> WorkspaceData {
+    WorkspaceData {
+        notes: data.notes.clone(),
+        active_file: data.active_file.clone(),
+        theme_light: data.theme_light,
+        pair_code: "",
+        open_files: data.open_files.clone(),
+        history: data.history.clone(),
+        version: data.version,
+        revision: data.revision,
     }
 }
 
@@ -133,7 +150,7 @@ fn unauthorized_json() -> http.Response {
 /// Tiny HTTP relay that exposes a pair-code-gated live workspace dashboard from disk. Every
 /// request re-reads `.sanguine/workspace.json`, so saved edits appear on refresh without IPC.
 /// Plain HTTP only; TLS is intentionally out of scope.
-layer RelayApp: http.App needs { std.sys.Fs } {
+layer RelayApp: http.App needs { std.sys.Fs, std.sys.Env } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", 0u32)?
         b.add(.Get, "/snapshot.json", 1u32)?
@@ -181,14 +198,16 @@ layer RelayApp: http.App needs { std.sys.Fs } {
                 if !authed {
                     return harden(unauthorized_json())
                 }
-                let body = std.json.encode_pretty(data)
+                // The pair code never leaves the server: strip it so authenticated JSON
+                // snapshots cannot leak the relay credential into logs or downstream caches.
+                let body = std.json.encode_pretty(redact_pair_code(data))
                 harden(http.Response.text(200u16, body).with_content_type("application/json; charset=utf-8"))
             },
             3u32 => {
                 if !authed {
                     return harden(unauthorized_json())
                 }
-                let body = std.json.encode_pretty(data)
+                let body = std.json.encode_pretty(redact_pair_code(data))
                 harden(http.Response.text(200u16, body).with_content_type("application/json; charset=utf-8"))
             },
             4u32 => {
@@ -210,8 +229,17 @@ layer RelayApp: http.App needs { std.sys.Fs } {
                     return harden(unauthorized_json())
                 }
                 // Request body size limit (Finding 5).
+                // Check declared size before buffering the full body: fail fast for oversized uploads.
+                let declared = req.header("Content-Length") ?? ""
+                if declared.len() > 0 {
+                    if parse_task_id(declared.trim()) is .Some(len) {
+                        if len > MAX_RELAY_BODY_BYTES {
+                            return harden(http.Response.text(413u16, "{\"error\":\"request too large\",\"limit\":65536}").with_content_type("application/json; charset=utf-8"))
+                        }
+                    }
+                }
                 let body_bytes: [u8] = req.body_bytes()
-                if body_bytes.len() > 65536u64 {
+                if body_bytes.len() > MAX_RELAY_BODY_BYTES {
                     return harden(http.Response.text(413u16, "{\"error\":\"request too large\",\"limit\":65536}").with_content_type("application/json; charset=utf-8"))
                 }
                 // Parse the JSON body into a WritePayload.
@@ -249,13 +277,20 @@ layer RelayApp: http.App needs { std.sys.Fs } {
                     open_files: data.open_files.clone(),
                     history: data.history.clone(),
                     version: WORKSPACE_VERSION,
-                    revision: data.revision + 1u32,
+                    revision: data.revision,
                 }
-                let saved = save_workspace(updated)
+                let saved = save_workspace_cas(updated, data.revision)
+                if saved is SaveOutcome.Conflict {
+                    return harden(http.Response.text(409u16, "{\"error\":\"revision conflict\",\"hint\":\"workspace changed concurrently, reload and retry\"}").with_content_type("application/json; charset=utf-8"))
+                }
                 if !save_succeeded(saved) {
                     return harden(http.Response.text(500u16, "{\"error\":\"write failed\"}").with_content_type("application/json; charset=utf-8"))
                 }
-                let body = std.json.encode_pretty(updated)
+                // Update revision for response (CAS writes revision+1)
+                updated.revision = data.revision + 1u32
+                // Redact pair code from response to prevent credential leakage in logs or screenshots.
+                let redacted = redact_pair_code(updated)
+                let body = std.json.encode_pretty(redacted)
                 harden(http.Response.text(200u16, body).with_content_type("application/json; charset=utf-8"))
             },
             _ => harden(http.Response.status(404u16)),
