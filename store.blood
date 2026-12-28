@@ -579,6 +579,54 @@ pub fn save_workspace_cas(data: WorkspaceData, expected: u32) -> SaveOutcome nee
     out
 }
 
+/// Compact workspace: removes tombstones beyond a reasonable limit while preserving
+/// all visible notes and recent tombstones. Returns true on successful save.
+pub fn compact_workspace() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let data = load_workspace()
+    let data_id = data.workspace_id.clone()
+    if data_id.len() == 0u64 { return false }
+    // Count visible notes.
+    let visible_notes = visible_notes(data.notes.clone())
+    let visible_len = visible_notes.len()
+    let total_notes = data.notes.len()
+    if total_notes <= MAX_NOTES { return true }
+    let tombstones_cap = MAX_NOTES - visible_len
+    let out_notes = Vec.with_capacity<Note>(MAX_NOTES)
+    // Keep all visible notes.
+    let k = 0u64
+    while k < visible_notes.len() {
+        out_notes.push(visible_notes[k].clone())
+        k += 1u64
+    }
+    // Keep recent tombstones up to cap (iterate newest first).
+    let i = total_notes
+    while i > 0u64 {
+        let idx = i - 1u64
+        if data.notes[idx].deleted && tombstones_cap > 0u64 {
+            out_notes.push(data.notes[idx].clone())
+            tombstones_cap -= 1u64
+        }
+        i -= 1u64
+    }
+    let compacted = WorkspaceData {
+        notes: out_notes,
+        active_file: data.active_file.clone(),
+        theme_light: data.theme_light,
+        pair_code: data.pair_code.clone(),
+        open_files: data.open_files.clone(),
+        history: data.history.clone(),
+        version: WORKSPACE_VERSION,
+        revision: data.revision,
+        workspace_id: data.workspace_id.clone(),
+    }
+    // Save via CAS at current revision.
+    let report = load_workspace_report()
+    if report.health is .Corrupt { return false }
+    let expected = report.data.revision
+    let outcome = save_workspace_cas(compacted, expected)
+    return save_succeeded(outcome)
+}
+
 /// Explicit recovery: archives existing workspace files as `.corrupt` siblings, then writes a
 /// fresh normalized workspace with a new entropy pair code. Only call this after the user has
 /// confirmed the reset (the CLI gates it behind `sanguine recover --confirm`).
