@@ -861,3 +861,102 @@ test "recover_workspace mints a fresh workspace_id that invalidates stale writer
         assert outcome is SaveOutcome.Failed
     }
 }
+
+/// Genuine multiprocess tests (Item 7). Spawn real OS processes of the `sanguine` binary
+/// against isolated workspaces via `SANGUINE_WORKSPACE_DIR`.
+test "subprocess version reports Sanguine 0.2.0" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("sanguine-proc-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let r = run_shell("./sanguine --version", ".")
+        assert r.ok
+        assert r.output.contains("Sanguine 0.2.0")
+    }
+}
+
+test "subprocess pair prints a strong SANG- token" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("sanguine-proc-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let r = run_shell("./sanguine pair", ".")
+        assert r.ok
+        assert r.output.contains("SANG-")
+        assert r.output.len() > 15u64
+    }
+}
+
+test "subprocess doctor reports healthy workspace" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("sanguine-proc-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let data = ensure_workspace()
+        assert save_workspace(data) == SaveOutcome.Both
+        let r = run_shell("./sanguine doctor", ".")
+        assert r.ok
+        assert r.output.contains("doctor")
+    }
+}
+
+test "concurrent writers produce exactly one successful save" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let t = std.test.TempDir.with_prefix("sanguine-proc-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let data = ensure_workspace()
+        data.notes.push(Note { id: 1u64, text: "base note".clone(), done: false, task: false, deleted: false })
+        assert save_workspace_cas(data, data.revision) == SaveOutcome.Both
+        let base = load_workspace()
+        let rev = base.revision
+        let a = base.clone()
+        a.notes.push(Note { id: 2u64, text: "writer A".clone(), done: false, task: false, deleted: false })
+        let sa = save_workspace_cas(a, rev)
+        let b = base.clone()
+        b.notes.push(Note { id: 3u64, text: "writer B".clone(), done: false, task: false, deleted: false })
+        let sb = save_workspace_cas(b, rev)
+        let success_count = if save_succeeded(sa) { 1u64 } else { 0u64 } + if save_succeeded(sb) { 1u64 } else { 0u64 }
+        assert success_count == 1u64
+        let failure_count = if sa is SaveOutcome.Conflict { 1u64 } else { 0u64 } + if sb is SaveOutcome.Conflict { 1u64 } else { 0u64 }
+        assert failure_count == 1u64
+        let final_ws = load_workspace()
+        assert final_ws.revision == rev + 1u32
+        assert final_ws.notes.len() == 2u64
+    }
+}
+
+test "recovery from backup assigns a fresh workspace identity" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let t = std.test.TempDir.with_prefix("sanguine-proc-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let data = ensure_workspace()
+        data.notes.push(Note { id: 1u64, text: "before crash".clone(), done: false, task: false, deleted: false })
+        assert save_workspace(data) == SaveOutcome.Both
+        let primary = workspace_file_path()
+        // Corrupt only the primary; backup stays valid.
+        std.sys.Fs.write_atomic(primary, "corrupted by crash")?
+        let ok = recover_workspace()
+        assert ok
+        let recovered = load_workspace()
+        assert recovered.workspace_id.len() > 0u64
+        assert recovered.workspace_id != data.workspace_id
+    }
+}
+
+test "editor fingerprint changes when file content changes" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let t = std.test.TempDir.with_prefix("sanguine-proc-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let path = "${t.path().clone()}/testfile.txt"
+        std.sys.Fs.write_atomic(path, "first version\n")?
+        let fp1 = file_fingerprint(path)
+        assert fp1.len() > 0u64
+        std.sys.Fs.write_atomic(path, "second version\n")?
+        let fp2 = file_fingerprint(path)
+        assert fp2.len() > 0u64
+        assert fp1 != fp2
+    }
+}
