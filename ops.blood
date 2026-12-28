@@ -3,6 +3,8 @@ namespace sanguine
 pub const MAX_FILE_BYTES: u64 = 2_097_152u64
 pub const SHELL_TIMEOUT_MS: u64 = 120_000u64
 pub const MAX_WALK_FILES: u64 = 400u64
+const FNV_OFFSET_BASIS: u64 = 14695981039346656037u64
+const FNV_PRIME: u64 = 1099511628211u64
 
 pub struct FileLoad {
     pub ok: bool
@@ -64,6 +66,34 @@ pub fn load_file(path: str) -> FileLoad needs { std.sys.Fs } {
         return FileLoad { ok: false, text: "", message: "$path is not valid UTF-8 text." }
     }
     FileLoad { ok: true, text, message: "Opened $path" }
+}
+
+/// Returns a content-based fingerprint for a text file: a hex-encoded FNV-1a hash over the
+/// file's bytes. Returns "" when the file cannot be read. Used by the editor to detect
+/// external modification between opening a file and saving it.
+pub fn file_fingerprint(path: str) -> str needs { std.sys.Fs } {
+    let file = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+    let bytes: [u8] = file
+    let hash: u64 = FNV_OFFSET_BASIS
+    let i = 0u64
+    while i < bytes.len() {
+        let byte = bytes[i].to_u64()
+        hash = (hash ^ byte) * FNV_PRIME
+        hash = hash ^ (hash >> 8)
+        i += 1u64
+    }
+    let out = std.text.with_capacity(16u64)
+    let j = 0u64
+    while j < 16u64 {
+        let byte = ((hash >> (60u64 - j * 4u64)) & 15u64).to_u8()
+        if byte < 10u8 {
+            std.text.push_byte(mut out, byte + '0')
+        } else {
+            std.text.push_byte(mut out, byte - 10u8 + 'a')
+        }
+        j += 1u64
+    }
+    out
 }
 
 pub fn save_file(path: str, text: str) -> FileSave needs { std.sys.Fs } {

@@ -29,6 +29,7 @@ pub struct Buffer {
     pub dirty: bool
     pub undo: Vec<Snapshot>
     pub redo: Vec<Snapshot>
+    pub fingerprint: str = ""
 }
 
 pub struct AppState {
@@ -65,7 +66,7 @@ pub struct AppState {
     pub last_search: str,
 }
 
-fn make_buffer(path: str, text: str) -> Buffer {
+fn make_buffer(path: str, text: str, fingerprint: str) -> Buffer {
     let saved = text.clone()
     Buffer {
         path: path.clone(),
@@ -76,6 +77,7 @@ fn make_buffer(path: str, text: str) -> Buffer {
         dirty: false,
         undo: Vec.new(),
         redo: Vec.new(),
+        fingerprint: fingerprint.clone(),
     }
 }
 
@@ -180,7 +182,8 @@ pub fn new_state() -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Rand
         if loaded.ok {
             let idx = buffers.len()
             if path == data.active_file { active = idx }
-            buffers.push(make_buffer(path, loaded.text))
+            let loaded_fingerprint = file_fingerprint(path)
+            buffers.push(make_buffer(path, loaded.text, loaded_fingerprint))
         }
     }
     if data.active_file.len() > 0 {
@@ -191,7 +194,8 @@ pub fn new_state() -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Rand
             let loaded = load_file(data.active_file)
             if loaded.ok {
                 active = buffers.len()
-                buffers.push(make_buffer(data.active_file.clone(), loaded.text))
+                let loaded_fingerprint = file_fingerprint(data.active_file.clone())
+                buffers.push(make_buffer(data.active_file.clone(), loaded.text, loaded_fingerprint))
             }
         }
     }
@@ -291,7 +295,7 @@ fn open_path(mut s: AppState, raw: str) needs { std.sys.Fs, std.sys.Env } {
         return
     }
     let idx = s.buffers.len()
-    s.buffers.push(make_buffer(path.clone(), loaded.text))
+    s.buffers.push(make_buffer(path.clone(), loaded.text, file_fingerprint(path.clone())))
     s.active = idx
     set_mode(mut s, .Editor)
     set_status(mut s, "Opened $path", true)
@@ -326,7 +330,14 @@ fn save_active(mut s: AppState) needs { std.sys.Fs, std.sys.Env } {
     }
     let idx = s.active
     let path = s.buffers[idx].path.clone()
+    let fingerprint = s.buffers[idx].fingerprint.clone()
     let text = s.buffers[idx].text.clone()
+    // Surface external-modification conflict if the file changed since open.
+    let current_fingerprint = file_fingerprint(path)
+    if fingerprint.len() > 0u64 && current_fingerprint.len() > 0u64 && fingerprint != current_fingerprint {
+        set_status(mut s, "File modified externally since open.", false)
+        return
+    }
     let saved = save_file(path, text)
     if saved.ok {
         s.buffers[idx].saved_text = s.buffers[idx].text.clone()
@@ -514,11 +525,16 @@ fn execute_shell(mut s: AppState, raw: str) needs { std.sys.Fs, std.sys.Process,
 
 fn toggle_relay(mut s: AppState) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if s.relay_running {
-        let _ = stop_relay(s.relay_pid)
-        s.relay_running = false
-        s.relay_pid = 0u64
-        set_mode(mut s, .Relay)
-        set_status(mut s, "Relay stopped and PID file cleared.", true)
+        // Reflect the real stop result: never claim a false success.
+        let stopped = stop_relay(s.relay_pid)
+        if stopped {
+            s.relay_running = false
+            s.relay_pid = 0u64
+            set_mode(mut s, .Relay)
+            set_status(mut s, "Relay stopped and PID file cleared.", true)
+        } else {
+            set_status(mut s, "Relay stop failed: process did not terminate.", false)
+        }
         return
     }
     persist_check(mut s)

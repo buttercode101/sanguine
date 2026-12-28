@@ -35,6 +35,7 @@ fn redact_pair_code(data: WorkspaceData) -> WorkspaceData {
         history: data.history.clone(),
         version: data.version,
         revision: data.revision,
+        workspace_id: data.workspace_id.clone(),
     }
 }
 
@@ -190,6 +191,7 @@ pub fn relay_write_response(data: WorkspaceData, payload: WritePayload) -> http.
         history: data.history.clone(),
         version: WORKSPACE_VERSION,
         revision: data.revision,
+        workspace_id: data.workspace_id.clone(),
     }
     let saved = save_workspace_cas(updated, data.revision)
     if saved is SaveOutcome.Conflict {

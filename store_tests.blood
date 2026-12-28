@@ -819,3 +819,45 @@ test "save_file rejects text larger than the 2 MiB editor limit" {
         assert saved.message.contains("exceeds the 2 MiB editor limit")
     }
 }
+
+test "save_workspace_cas rejects stale writer with mismatched workspace_id" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let t = std.test.TempDir.with_prefix("sanguine-cas-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        // Persist a workspace the normal way: ensure mints a workspace_id.
+        let seed = ensure_workspace()
+        assert seed.workspace_id.len() > 0u64
+        // Load what is actually on disk and confirm the identity round-trips.
+        let disk = load_workspace()
+        assert disk.workspace_id == seed.workspace_id
+        // A stale writer that still holds a *different* generation must be rejected.
+        let stale = seed.clone()
+        stale.workspace_id = "DEADBEEFDEADBEEF".clone()
+        let outcome = save_workspace_cas(stale, disk.revision)
+        assert outcome is SaveOutcome.Failed
+        // The on-disk workspace must be untouched: same identity, same revision.
+        let after = load_workspace()
+        assert after.workspace_id == disk.workspace_id
+        assert after.revision == disk.revision
+    }
+}
+
+test "recover_workspace mints a fresh workspace_id that invalidates stale writers" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let t = std.test.TempDir.with_prefix("sanguine-recover-id-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        // Seed a workspace and record its generation.
+        let before = ensure_workspace()
+        assert before.workspace_id.len() > 0u64
+        // A writer holding the pre-recovery generation must be refused afterwards.
+        let stale = before.clone()
+        assert recover_workspace()
+        let after = load_workspace()
+        assert after.workspace_id.len() > 0u64
+        assert after.workspace_id != before.workspace_id
+        let outcome = save_workspace_cas(stale, after.revision)
+        assert outcome is SaveOutcome.Failed
+    }
+}

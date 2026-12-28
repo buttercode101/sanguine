@@ -75,6 +75,22 @@ pub fn new_pair_code() -> str needs { std.sys.Random } {
     }
 }
 
+/// Generates a fresh 16-hex-char workspace generation identity using OS entropy. Every
+/// recovery and fresh workspace creation assigns a new identity, so stale writers holding an
+/// old generation can never commit a revision against a newer workspace even if the revision
+/// counter wraps or resets. Returns "" when entropy is unavailable (callers must treat a
+/// missing identity as a hard failure rather than saving with a guessable empty value).
+pub fn new_workspace_id() -> str needs { std.sys.Random } {
+    let got: Option<Vec<u8>> = try { Option.Some(std.sys.Random.bytes(8u64)?) } catch { _ => Option.None }
+    match got {
+        .Some(bytes) => {
+            if bytes.len() != 8u64 { return "".clone() }
+            return random_hex(bytes)
+        },
+        .None => "",
+    }
+}
+
 /// True for the current grouped, 12-hex-digit token format. Legacy 4-digit codes are migrated at
 /// startup so a relay access token is never derived solely from a predictable file name.
 pub fn is_strong_pair_code(raw: str) -> bool {
@@ -410,10 +426,10 @@ pub fn workspace_health() -> WorkspaceHealth needs { std.sys.Fs, std.sys.Env } {
 /// is preserved before a repair or explicit reset overwrites the working copy. Uses an
 /// OS-level copy instead of loading the whole (possibly gigantic or non-regular) file into
 /// memory, so archiving corrupt input cannot exhaust the process.
-fn preserve_corrupt_copy(path: str) needs { std.sys.Fs } {
-    if !exists_quiet(path) { return }
-    let meta = try { std.sys.Fs.lstat(path)? } catch { _ => return }
-    if !(meta.kind is .File) { return }
+fn preserve_corrupt_copy(path: str) -> bool needs { std.sys.Fs } {
+    if !exists_quiet(path) { return true }
+    let meta = try { std.sys.Fs.lstat(path)? } catch { _ => return false }
+    if !(meta.kind is .File) { return false }
     let n = 0u64
     while n <= 1000u64 {
         let candidate = if n == 0u64 { "${path}.corrupt" } else { "${path}.corrupt.${n}" }
@@ -422,10 +438,11 @@ fn preserve_corrupt_copy(path: str) needs { std.sys.Fs } {
             if !copied {
                 let _ = try { std.sys.Fs.remove(candidate)?; true } catch { _ => false }
             }
-            return
+            return true
         }
         n += 1u64
     }
+    false
 }
 
 /// Loads the persisted workspace from the workspace base directory (default `.sanguine`, or
@@ -514,20 +531,48 @@ pub fn save_workspace_cas(data: WorkspaceData, expected: u32) -> SaveOutcome nee
         if disk_rev != expected {
             SaveOutcome.Conflict
         } else {
-            if current.health is .RecoveredFromBackup {
-                preserve_corrupt_copy(primary_path(base))
+            // When the primary was corrupt and we are recovering from the backup,
+            // archive the corrupt primary first: evidence must be preserved before
+            // the primary is overwritten. If archival fails, abort and report Failed.
+            if current.health is .RecoveredFromBackup && !preserve_corrupt_copy(primary_path(base)) {
+                SaveOutcome.Failed
+            } else {
+                // Validate workspace identity. A non-empty data identity must match the
+                // on-disk identity (stale writers holding an old generation are rejected).
+                // An empty data identity is allowed for legacy callers: the on-disk identity
+                // is preserved when writing, so recovery protection still holds for all
+                // callers that carried an identity forward.
+                let disk_has_id = current.data.workspace_id.len() > 0u64
+                let data_has_id = data.workspace_id.len() > 0u64
+                let workspace_matches = if disk_has_id && data_has_id {
+                    data.workspace_id == current.data.workspace_id
+                } else {
+                    true
+                };
+                if !workspace_matches {
+                    SaveOutcome.Failed
+                } else {
+                    // Preserve the on-disk identity unless the caller supplied one.
+                    let next_id = if data_has_id {
+                        data.workspace_id.clone()
+                    } else {
+                        current.data.workspace_id.clone()
+                    }
+                    // Proceed with normal save, preserving the workspace_id
+                    let next = WorkspaceData {
+                        notes: data.notes.clone(),
+                        active_file: data.active_file.clone(),
+                        theme_light: data.theme_light,
+                        pair_code: data.pair_code.clone(),
+                        open_files: data.open_files.clone(),
+                        history: data.history.clone(),
+                        version: WORKSPACE_VERSION,
+                        revision: expected + 1u32,
+                        workspace_id: next_id,
+                    }
+                    save_workspace_unlocked(base, next)
+                }
             }
-            let next = WorkspaceData {
-                notes: data.notes.clone(),
-                active_file: data.active_file.clone(),
-                theme_light: data.theme_light,
-                pair_code: data.pair_code.clone(),
-                open_files: data.open_files.clone(),
-                history: data.history.clone(),
-                version: WORKSPACE_VERSION,
-                revision: expected + 1u32,
-            }
-            save_workspace_unlocked(base, next)
         }
     }
     std.sys.Fs.Lock.release(move lock)
@@ -543,14 +588,22 @@ pub fn recover_workspace() -> bool needs { std.sys.Fs, std.sys.Random, std.sys.E
     if !made_dir { return false }
     let lock_path = "${base}/workspace.lock"
     let lock = try { std.sys.Fs.lock_path(lock_path, .Exclusive)? } catch { _ => return false }
-    preserve_corrupt_copy(primary_path(base))
-    preserve_corrupt_copy(backup_path(base))
-    let data = empty_workspace()
-    data.version = WORKSPACE_VERSION
-    data.pair_code = new_pair_code()
-    data.revision = 1u32
-    let ok = if is_strong_pair_code(data.pair_code) {
-        save_succeeded(save_workspace_unlocked(base, data))
+    // Archive both workspace files before overwriting anything. If either archive fails,
+    // abort recovery without touching the original files: reporting success here would
+    // silently destroy the user's only copy.
+    let primary_ok = preserve_corrupt_copy(primary_path(base))
+    let backup_ok = preserve_corrupt_copy(backup_path(base))
+    let ok = if primary_ok && backup_ok {
+        let data = empty_workspace()
+        data.version = WORKSPACE_VERSION
+        data.pair_code = new_pair_code()
+        data.revision = 1u32
+        data.workspace_id = new_workspace_id()
+        if is_strong_pair_code(data.pair_code) && data.workspace_id.len() > 0u64 {
+            save_succeeded(save_workspace_unlocked(base, data))
+        } else {
+            false
+        }
     } else {
         false
     }
@@ -572,6 +625,7 @@ pub fn normalize_workspace(data: WorkspaceData) -> WorkspaceData {
         history: data.history.clone(),
         version: WORKSPACE_VERSION,
         revision: data.revision,
+        workspace_id: data.workspace_id.clone(),
     }
     if out.active_file.len() > 0 && out.open_files.len() == 0 {
         out.open_files.push(out.active_file.clone())
@@ -622,6 +676,13 @@ pub fn ensure_workspace() -> WorkspaceData needs { std.sys.Fs, std.sys.Random, s
         }
         if !is_strong_pair_code(data.pair_code) {
             data.pair_code = new_pair_code()
+            changed = true
+        }
+        // Mint a workspace generation identity when missing (fresh or legacy workspace).
+        // If entropy fails we still save (empty id upgrades on the next launch); identity
+        // enforcement only kicks in once a non-empty id is persisted.
+        if data.workspace_id.len() == 0u64 {
+            data.workspace_id = new_workspace_id()
             changed = true
         }
         // Fail closed: if OS entropy could not mint a strong token, do not overwrite the
