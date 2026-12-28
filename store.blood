@@ -7,6 +7,22 @@ pub const WORKSPACE_VERSION: u32 = 3u32
 pub const MAX_WORKSPACE_BYTES: u64 = 1_048_576u64
 pub const MAX_HISTORY: u64 = 128u64
 
+/// Health of the persisted workspace as observed on disk. `Missing` is a fresh install and is
+/// safe to initialize; `Corrupt` means existing files could not be decoded (or were too large)
+/// and MUST NOT be silently overwritten with an empty workspace.
+@derive(Copy, Eq, Show)
+pub enum WorkspaceHealth {
+    Healthy,
+    RecoveredFromBackup,
+    Missing,
+    Corrupt,
+}
+
+pub struct WorkspaceLoad {
+    pub data: WorkspaceData,
+    pub health: WorkspaceHealth,
+}
+
 pub fn empty_workspace() -> WorkspaceData {
     WorkspaceData {
         notes: Vec.new(),
@@ -95,7 +111,13 @@ fn strip_pair_separators(raw: str) -> str {
 /// callers keep working.
 pub fn normalize_pair_code(raw: str) -> str {
     let upper = raw.trim().upper()
-    let body = if upper.starts_with("SANG-") { upper[5..].clone() } else { upper.clone() }
+    let body = if upper.starts_with("SANG-") {
+        upper[5..].clone()
+    } else if upper.starts_with("SANG") && upper.len() >= 5 {
+        upper[4..].clone()
+    } else {
+        upper.clone()
+    }
     let compact = strip_pair_separators(body)
     let bs: [u8] = compact
     if bs.len() == 12u64 {
@@ -136,15 +158,25 @@ pub fn normalize_pair_code(raw: str) -> str {
     derive_pair_code(upper)
 }
 
-fn workspace_dir() -> str needs { std.sys.Env } {
+pub fn workspace_dir() -> str needs { std.sys.Env } {
     match std.sys.Env.var("SANGUINE_WORKSPACE_DIR") {
         .Some(dir) => if dir.len() > 0 { dir.clone() } else { WORKSPACE_DIR.clone() },
         .None => WORKSPACE_DIR.clone(),
     }
 }
 
-fn primary_path(base: str) -> str { "${base}/workspace.json" }
-fn backup_path(base: str) -> str { "${base}/workspace.json.bak" }
+pub fn primary_path(base: str) -> str { "${base}/workspace.json" }
+pub fn backup_path(base: str) -> str { "${base}/workspace.json.bak" }
+
+/// Path to the persisted workspace JSON, honoring `$SANGUINE_WORKSPACE_DIR`.
+pub fn workspace_file_path() -> str needs { std.sys.Env } {
+    primary_path(workspace_dir())
+}
+
+/// Path to the backup workspace JSON, honoring `$SANGUINE_WORKSPACE_DIR`.
+pub fn workspace_backup_path() -> str needs { std.sys.Env } {
+    backup_path(workspace_dir())
+}
 
 fn read_candidate(path: str) -> str needs { std.sys.Fs } {
     let bytes = try { std.sys.Fs.read_regular_bounded(path, MAX_WORKSPACE_BYTES + 1u64)? } catch { _ => return "".clone() }
@@ -172,55 +204,242 @@ pub fn total_note_bytes(data: WorkspaceData) -> u64 {
     total
 }
 
-/// Union of two note lists by id: every note from `ours` is kept; a note from `theirs` is
-/// appended only if no id already exists (the in-memory state wins on conflicts). Used after
-/// a compare-and-swap conflict so a concurrent relay write is never silently dropped.
-pub fn merge_notes(ours: Vec<Note>, theirs: Vec<Note>) -> Vec<Note> {
-    let out = Vec.with_capacity<Note>(ours.len() + theirs.len())
-    for i in 0..ours.len() {
-        out.push(ours[i].clone())
-    }
-    for i in 0..theirs.len() {
-        let note = theirs[i].clone()
-        let found = false
-        for j in 0..out.len() {
-            if out[j].id == note.id {
-                found = true
-                break
-            }
+@derive(Eq, Show)
+pub struct NoteSlot {
+    pub found: bool,
+    pub note: Note,
+}
+
+fn tombstone_note(id: u64) -> Note {
+    Note { id, text: "", done: false, task: false, deleted: true }
+}
+
+fn lookup_note(notes: Vec<Note>, id: u64) -> NoteSlot {
+    for i in 0..notes.len() {
+        if notes[i].id == id {
+            return NoteSlot { found: true, note: notes[i].clone() }
         }
-        if !found {
-            out.push(note)
+    }
+    NoteSlot { found: false, note: tombstone_note(id) }
+}
+
+fn note_equal(a: Note, b: Note) -> bool {
+    a.id == b.id && a.text == b.text && a.done == b.done && a.task == b.task && a.deleted == b.deleted
+}
+
+fn note_deleted(slot: NoteSlot) -> bool {
+    !slot.found || slot.note.deleted
+}
+
+fn append_unique_id(mut ids: Vec<u64>, id: u64) {
+    for i in 0..ids.len() {
+        if ids[i] == id { return }
+    }
+    ids.push(id)
+}
+
+fn max_note_id(notes: Vec<Note>) -> u64 {
+    let max_id = 0u64
+    for i in 0..notes.len() {
+        if notes[i].id > max_id { max_id = notes[i].id }
+    }
+    max_id
+}
+
+fn merge_note_changes(base: Note, local: Note, disk: Note) -> Note {
+    let out = Note {
+        id: base.id,
+        text: base.text.clone(),
+        done: base.done,
+        task: base.task,
+        deleted: base.deleted,
+    }
+    let local_text_changed = local.text != base.text
+    if local_text_changed {
+        out.text = local.text.clone()
+    } else if disk.text != base.text {
+        out.text = disk.text.clone()
+    }
+    if local.done != base.done {
+        out.done = local.done
+    } else if disk.done != base.done {
+        out.done = disk.done
+    }
+    if local.task != base.task {
+        out.task = local.task
+    } else if disk.task != base.task {
+        out.task = disk.task
+    }
+    out.deleted = base.deleted || local.deleted || disk.deleted
+    out
+}
+
+/// Three-way merge of note/task lists: `base` is the last state both writers agreed on,
+/// `local` is the in-memory state being saved, and `disk` is the newer persisted state.
+///
+/// Guarantees:
+/// - Concurrent creations with colliding numeric ids are both preserved by renumbering the
+///   local newcomer.
+/// - Deletions are tombstone-dominant: a deleted note is never resurrected by a stale writer.
+/// - Unchanged fields take the changed side; a field changed on both sides resolves to local.
+pub fn merge_notes(base: Vec<Note>, local: Vec<Note>, disk: Vec<Note>) -> Vec<Note> {
+    let out = Vec.with_capacity<Note>(base.len() + local.len() + disk.len())
+    let ids = Vec.with_capacity<u64>(base.len() + local.len() + disk.len())
+    for i in 0..base.len() { append_unique_id(mut ids, base[i].id) }
+    for i in 0..disk.len() { append_unique_id(mut ids, disk[i].id) }
+    for i in 0..local.len() { append_unique_id(mut ids, local[i].id) }
+    let high = max_note_id(base)
+    let local_max = max_note_id(local)
+    if local_max > high { high = local_max }
+    let disk_max = max_note_id(disk)
+    if disk_max > high { high = disk_max }
+    let next_alloc = high + 1u64
+
+    for k in 0..ids.len() {
+        let id = ids[k]
+        let b = lookup_note(base, id)
+        let l = lookup_note(local, id)
+        let d = lookup_note(disk, id)
+        if b.found {
+            if b.note.deleted || note_deleted(l) || note_deleted(d) {
+                out.push(tombstone_note(id))
+            } else if note_equal(l.note.clone(), b.note.clone()) {
+                out.push(d.note.clone())
+            } else if note_equal(d.note.clone(), b.note.clone()) {
+                out.push(l.note.clone())
+            } else {
+                out.push(merge_note_changes(b.note.clone(), l.note.clone(), d.note.clone()))
+            }
+        } else if l.found && d.found {
+            if note_deleted(l) && note_deleted(d) {
+                out.push(tombstone_note(id))
+            } else if note_deleted(l) {
+                out.push(tombstone_note(id))
+                out.push(Note {
+                    id: next_alloc,
+                    text: d.note.text.clone(),
+                    done: d.note.done,
+                    task: d.note.task,
+                    deleted: false,
+                })
+                next_alloc += 1u64
+            } else if note_deleted(d) {
+                out.push(tombstone_note(id))
+                out.push(Note {
+                    id: next_alloc,
+                    text: l.note.text.clone(),
+                    done: l.note.done,
+                    task: l.note.task,
+                    deleted: false,
+                })
+                next_alloc += 1u64
+            } else if note_equal(l.note.clone(), d.note.clone()) {
+                out.push(l.note.clone())
+            } else {
+                // Concurrent creation collision on the same numeric id: keep disk's id and
+                // move the local newcomer to a fresh id so neither note is discarded.
+                out.push(d.note.clone())
+                out.push(Note {
+                    id: next_alloc,
+                    text: l.note.text.clone(),
+                    done: l.note.done,
+                    task: l.note.task,
+                    deleted: false,
+                })
+                next_alloc += 1u64
+            }
+        } else if l.found {
+            out.push(l.note.clone())
+        } else if d.found {
+            out.push(d.note.clone())
         }
     }
     out
 }
 
-/// Loads the persisted workspace from the workspace base directory (default `.sanguine`, or
-/// `$SANGUINE_WORKSPACE_DIR` when set for test isolation). If the primary file is missing or
-/// corrupt, the last known-good backup is used; either failure falls back to an empty board
-/// rather than aborting startup.
-/// If the loaded workspace's note data exceeds the byte limit, an empty workspace is returned.
-pub fn load_workspace() -> WorkspaceData needs { std.sys.Fs, std.sys.Env } {
-    let base = workspace_dir()
-    let primary = read_candidate(primary_path(base))
-    if decode_workspace(primary) is .Some(data) {
-        if total_note_bytes(data) > MAX_WORKSPACE_BYTES { return empty_workspace() }
-        return data
-    }
-    let backup = read_candidate(backup_path(base))
-    if decode_workspace(backup) is .Some(data) {
-        if total_note_bytes(data) > MAX_WORKSPACE_BYTES { return empty_workspace() }
-        return data
-    }
-    empty_workspace()
+fn exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { _ => false }
 }
 
-/// Persists the workspace with atomic replace plus a mirrored recovery copy. The backup is
-/// written before the primary so the primary always holds the newest complete document. Both
-/// writes go through exclusive sibling temp files, so a crash cannot leave a torn JSON file.
-/// The workspace base directory is resolved from `workspace_dir()` (`.sanguine` by default,
-/// overridable via `$SANGUINE_WORKSPACE_DIR` for test atomicity).
+fn valid_workspace(text: str) -> Option<WorkspaceData> {
+    match decode_workspace(text) {
+        .Some(data) => {
+            if total_note_bytes(data) > MAX_WORKSPACE_BYTES { Option.None } else { Option.Some(data) }
+        },
+        .None => Option.None,
+    }
+}
+
+fn load_workspace_report_at(base: str) -> WorkspaceLoad needs { std.sys.Fs } {
+    let primary = primary_path(base)
+    let backup = backup_path(base)
+    let primary_exists = exists_quiet(primary)
+    let backup_exists = exists_quiet(backup)
+    if primary_exists {
+        let ptext = read_candidate(primary)
+        if valid_workspace(ptext) is .Some(data) {
+            return WorkspaceLoad { data, health: .Healthy }
+        }
+    }
+    if backup_exists {
+        let btext = read_candidate(backup)
+        if valid_workspace(btext) is .Some(data) {
+            return WorkspaceLoad { data, health: .RecoveredFromBackup }
+        }
+    }
+    if primary_exists || backup_exists {
+        return WorkspaceLoad { data: empty_workspace(), health: .Corrupt }
+    }
+    WorkspaceLoad { data: empty_workspace(), health: .Missing }
+}
+
+/// Inspects the persisted workspace and reports its health alongside the best available data.
+/// Primary wins; a valid backup recovers a corrupt or missing primary and is marked
+/// `RecoveredFromBackup`. Existing files that cannot be decoded are reported as `Corrupt` and
+/// are left untouched until an explicit recovery command is confirmed.
+pub fn load_workspace_report() -> WorkspaceLoad needs { std.sys.Fs, std.sys.Env } {
+    load_workspace_report_at(workspace_dir())
+}
+
+/// Health-only probe that never mutates the workspace.
+pub fn workspace_health() -> WorkspaceHealth needs { std.sys.Fs, std.sys.Env } {
+    load_workspace_report().health
+}
+
+/// Copies a corrupt workspace file next to itself as `<path>.corrupt[.N]` so evidence is
+/// preserved before a repair or explicit reset overwrites the working copy.
+fn preserve_corrupt_copy(path: str) needs { std.sys.Fs } {
+    if !exists_quiet(path) { return }
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => return }
+    let candidate = "${path}.corrupt"
+    if !exists_quiet(candidate) {
+        let _ = try { std.sys.Fs.write_atomic(candidate, bytes)?; true } catch { _ => false }
+        return
+    }
+    let n = 1u64
+    while n <= 1000u64 {
+        let next = "${path}.corrupt.${n}"
+        if !exists_quiet(next) {
+            let _ = try { std.sys.Fs.write_atomic(next, bytes)?; true } catch { _ => false }
+            return
+        }
+        n += 1u64
+    }
+}
+
+/// Loads the persisted workspace from the workspace base directory (default `.sanguine`, or
+/// `$SANGUINE_WORKSPACE_DIR` when set for test isolation). A valid backup is used when the
+/// primary is missing or corrupt; if neither decodes, an empty board is returned in memory
+/// without altering the files on disk (see `load_workspace_report` and `recover_workspace`).
+pub fn load_workspace() -> WorkspaceData needs { std.sys.Fs, std.sys.Env } {
+    load_workspace_report().data
+}
+
+/// Persists the workspace with atomic replace plus a mirrored recovery copy. The primary is
+/// written first and then the backup mirrors it; both use atomic replace so a crash can never
+/// leave a torn JSON file and the primary always holds the newest complete document. Callers
+/// serialize through an exclusive advisory lock on `<base>/workspace.lock` so the whole
+/// read-validate-write sequence is atomic across processes.
 @derive(Eq, Show)
 pub enum SaveOutcome {
     PrimaryOnly,
@@ -230,21 +449,28 @@ pub enum SaveOutcome {
     Conflict,
 }
 
-/// Persist the workspace. The primary file is written first; the backup mirrors it. If the
-/// primary write fails, we still attempt the backup so the last known-good document is not lost.
-pub fn save_workspace(data: WorkspaceData) -> SaveOutcome needs { std.sys.Fs, std.sys.Env } {
+fn save_workspace_unlocked(base: str, data: WorkspaceData) -> SaveOutcome needs { std.sys.Fs } {
     let body = std.json.encode_pretty(data)
     // Write-side size guard: the encoded workspace must not exceed the byte limit.
     if body.len() > MAX_WORKSPACE_BYTES { return SaveOutcome.Failed }
-    let base = workspace_dir()
-    let made_dir = try { std.sys.Fs.make_dir_all(base)?; true } catch { _ => false }
-    if !made_dir { return SaveOutcome.Failed }
     let primary_ok = try { std.sys.Fs.write_atomic(primary_path(base), body)?; true } catch { _ => false }
     let backup_ok = try { std.sys.Fs.write_atomic(backup_path(base), body)?; true } catch { _ => false }
     if primary_ok && backup_ok { SaveOutcome.Both }
     else if primary_ok { SaveOutcome.PrimaryOnly }
     else if backup_ok { SaveOutcome.BackupOnly }
     else { SaveOutcome.Failed }
+}
+
+/// Persist the workspace under the cross-process workspace lock.
+pub fn save_workspace(data: WorkspaceData) -> SaveOutcome needs { std.sys.Fs, std.sys.Env } {
+    let base = workspace_dir()
+    let made_dir = try { std.sys.Fs.make_dir_all(base)?; true } catch { _ => false }
+    if !made_dir { return SaveOutcome.Failed }
+    let lock_path = "${base}/workspace.lock"
+    let lock = try { std.sys.Fs.lock_path(lock_path, .Exclusive)? } catch { _ => return SaveOutcome.Failed }
+    let out = save_workspace_unlocked(base, data)
+    std.sys.Fs.Lock.release(move lock)
+    out
 }
 
 /// True when the outcome means the primary workspace at least was written.
@@ -256,36 +482,79 @@ pub fn save_succeeded(out: SaveOutcome) -> bool {
     }
 }
 
-/// Current on-disk workspace revision, or 0 if missing/corrupt.
-pub fn current_revision() -> u32 needs { std.sys.Fs, std.sys.Env } {
-    let base = workspace_dir()
+fn current_revision_at(base: str) -> u32 needs { std.sys.Fs } {
     let primary = read_candidate(primary_path(base))
-    if decode_workspace(primary) is .Some(data) { return data.revision }
+    if valid_workspace(primary) is .Some(data) { return data.revision }
     let backup = read_candidate(backup_path(base))
-    if decode_workspace(backup) is .Some(data) { return data.revision }
+    if valid_workspace(backup) is .Some(data) { return data.revision }
     0u32
 }
 
-/// Compare-and-swap save: persists `data` only when the on-disk revision still equals
-/// `expected` (the value observed on load). On success the stored revision becomes
-/// `expected + 1`. Returns `SaveOutcome.Conflict` if the disk revision has changed,
-/// indicating a concurrent modification that requires reload and retry.
+/// Current on-disk workspace revision, or 0 if missing/corrupt.
+pub fn current_revision() -> u32 needs { std.sys.Fs, std.sys.Env } {
+    current_revision_at(workspace_dir())
+}
+
+/// Atomic compare-and-swap save: acquires an exclusive cross-process file lock for the whole
+/// read-validate-write sequence, checks that the on-disk revision still equals `expected`, and
+/// only then persists `data` with revision `expected + 1`. Concurrent writers cannot both pass
+/// the check: one commits and the other receives `SaveOutcome.Conflict`.
 pub fn save_workspace_cas(data: WorkspaceData, expected: u32) -> SaveOutcome needs { std.sys.Fs, std.sys.Env } {
-    let disk_rev = current_revision()
-    if disk_rev != expected {
-        return SaveOutcome.Conflict
+    let base = workspace_dir()
+    let made_dir = try { std.sys.Fs.make_dir_all(base)?; true } catch { _ => false }
+    if !made_dir { return SaveOutcome.Failed }
+    let lock_path = "${base}/workspace.lock"
+    let lock = try { std.sys.Fs.lock_path(lock_path, .Exclusive)? } catch { _ => return SaveOutcome.Failed }
+    let current = load_workspace_report_at(base)
+    let out = if current.health is .Corrupt {
+        SaveOutcome.Failed
+    } else {
+        let disk_rev = if current.health is .Missing { 0u32 } else { current.data.revision }
+        if disk_rev != expected {
+            SaveOutcome.Conflict
+        } else {
+            if current.health is .RecoveredFromBackup {
+                preserve_corrupt_copy(primary_path(base))
+            }
+            let next = WorkspaceData {
+                notes: data.notes.clone(),
+                active_file: data.active_file.clone(),
+                theme_light: data.theme_light,
+                pair_code: data.pair_code.clone(),
+                open_files: data.open_files.clone(),
+                history: data.history.clone(),
+                version: WORKSPACE_VERSION,
+                revision: expected + 1u32,
+            }
+            save_workspace_unlocked(base, next)
+        }
     }
-    let next = WorkspaceData {
-        notes: data.notes.clone(),
-        active_file: data.active_file.clone(),
-        theme_light: data.theme_light,
-        pair_code: data.pair_code.clone(),
-        open_files: data.open_files.clone(),
-        history: data.history.clone(),
-        version: WORKSPACE_VERSION,
-        revision: expected + 1u32,
+    std.sys.Fs.Lock.release(move lock)
+    out
+}
+
+/// Explicit recovery: archives existing workspace files as `.corrupt` siblings, then writes a
+/// fresh normalized workspace with a new entropy pair code. Only call this after the user has
+/// confirmed the reset (the CLI gates it behind `sanguine recover --confirm`).
+pub fn recover_workspace() -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Env } {
+    let base = workspace_dir()
+    let made_dir = try { std.sys.Fs.make_dir_all(base)?; true } catch { _ => false }
+    if !made_dir { return false }
+    let lock_path = "${base}/workspace.lock"
+    let lock = try { std.sys.Fs.lock_path(lock_path, .Exclusive)? } catch { _ => return false }
+    preserve_corrupt_copy(primary_path(base))
+    preserve_corrupt_copy(backup_path(base))
+    let data = empty_workspace()
+    data.version = WORKSPACE_VERSION
+    data.pair_code = new_pair_code()
+    data.revision = 1u32
+    let ok = if is_strong_pair_code(data.pair_code) {
+        save_succeeded(save_workspace_unlocked(base, data))
+    } else {
+        false
     }
-    save_workspace(next)
+    std.sys.Fs.Lock.release(move lock)
+    ok
 }
 
 /// Ensures a workspace has a stable, high-entropy pair token and current schema version. Returns
@@ -325,28 +594,59 @@ pub fn normalize_workspace(data: WorkspaceData) -> WorkspaceData {
     out
 }
 
-/// Full startup/relay identity repair: loads the workspace from disk (with backup recovery),
-/// upgrades weak or legacy pair codes with OS entropy, normalizes collections, and saves only
-/// when something changed. The workspace base directory is resolved from `workspace_dir()` (`.sanguine`
-/// by default, overridable via `$SANGUINE_WORKSPACE_DIR` for test isolation).
+/// Full startup/relay identity repair: loads the workspace from disk, upgrades weak or legacy
+/// pair codes with OS entropy, normalizes collections, repairs a corrupt primary from a valid
+/// backup, and saves through the atomic CAS path only when something changed. If every
+/// existing workspace file is corrupt, the files are preserved untouched and an empty board is
+/// returned in memory until the user explicitly runs `sanguine recover --confirm`.
+/// The workspace base directory is resolved from `workspace_dir()` (`.sanguine` by default,
+/// overridable via `$SANGUINE_WORKSPACE_DIR` for test isolation).
 pub fn ensure_workspace() -> WorkspaceData needs { std.sys.Fs, std.sys.Random, std.sys.Env } {
-    let loaded = load_workspace()
-    let data = normalize_workspace(loaded)
-    let changed = data.version != loaded.version || data.pair_code != loaded.pair_code
-        || data.open_files.len() != loaded.open_files.len() || data.history.len() != loaded.history.len()
-        || data.active_file != loaded.active_file
-        || data.revision != loaded.revision  // stale-disk detection via revision field
-    let canonical = normalize_pair_code(data.pair_code)
-    if canonical != data.pair_code {
-        data.pair_code = canonical
-        changed = true
+    let report = load_workspace_report()
+    if report.health is .Corrupt {
+        return empty_workspace()
     }
-    if !is_strong_pair_code(data.pair_code) {
-        data.pair_code = new_pair_code()
-        changed = true
+    let current_report = report
+    let attempt = 0u64
+    while attempt < 4u64 {
+        let loaded = current_report.data
+        let data = normalize_workspace(loaded)
+        let changed = data.version != loaded.version || data.pair_code != loaded.pair_code
+            || data.open_files.len() != loaded.open_files.len() || data.history.len() != loaded.history.len()
+            || data.active_file != loaded.active_file
+        let canonical = normalize_pair_code(data.pair_code)
+        if canonical != data.pair_code {
+            data.pair_code = canonical
+            changed = true
+        }
+        if !is_strong_pair_code(data.pair_code) {
+            data.pair_code = new_pair_code()
+            changed = true
+        }
+        // Fail closed: if OS entropy could not mint a strong token, do not overwrite the
+        // workspace with a weak/empty pair code. The next launch will retry.
+        if !is_strong_pair_code(data.pair_code) {
+            return data
+        }
+        let repair = current_report.health is .RecoveredFromBackup
+        if changed || repair {
+            let out = save_workspace_cas(data, loaded.revision)
+            if out is SaveOutcome.Conflict {
+                let fresh = load_workspace_report()
+                if fresh.health is .Corrupt {
+                    return empty_workspace()
+                }
+                current_report = fresh
+                attempt += 1u64
+            } else if save_succeeded(out) {
+                data.revision = loaded.revision + 1u32
+                return data
+            } else {
+                return data
+            }
+        } else {
+            return data
+        }
     }
-    if changed {
-        let _ = save_workspace(data)
-    }
-    data
+    normalize_workspace(current_report.data)
 }

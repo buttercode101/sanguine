@@ -46,6 +46,8 @@ pub struct AppState {
     pub terminal_log: Vec<CommandRecord>,
     pub terminal_scroll: u64,
     pub data: WorkspaceData,
+    /// Notes/tasks as last persisted or loaded; the base for three-way merges on CAS conflict.
+    pub base_notes: Vec<Note>,
     pub relay_running: bool,
     pub relay_port: u16,
     pub relay_pid: u64,
@@ -110,7 +112,7 @@ fn sync_data(s: AppState) -> WorkspaceData {
         notes: s.data.notes.clone(),
         active_file: active,
         theme_light: s.data.theme_light,
-        pair_code: s.pair_code.clone(),
+        pair_code: s.data.pair_code.clone(),
         open_files,
         history: s.history.clone(),
         version: WORKSPACE_VERSION,
@@ -124,22 +126,26 @@ fn sync_data(s: AppState) -> WorkspaceData {
 /// single retry; if that also fails we return false so the caller knows the save did not go
 /// through.
 fn persist(mut s: AppState) -> bool needs { std.sys.Fs, std.sys.Env } {
-    let out = save_workspace_cas(sync_data(s), s.data.revision)
-    if save_succeeded(out) {
-        s.data.revision = s.data.revision + 1u32
-        return true
-    }
-    if out is SaveOutcome.Conflict {
-        // A concurrent writer (e.g. the relay) advanced the disk revision. Merge the disk
-        // state into memory and retry once against the new revision so neither side's changes
-        // are lost.
-        let disk = load_workspace()
-        s.data.notes = merge_notes(s.data.notes, disk.notes)
-        s.data.revision = disk.revision
-        let retry = save_workspace_cas(sync_data(s), s.data.revision)
-        if save_succeeded(retry) {
+    let attempt = 0u64
+    while attempt < 4u64 {
+        let out = save_workspace_cas(sync_data(s), s.data.revision)
+        if save_succeeded(out) {
             s.data.revision = s.data.revision + 1u32
+            s.base_notes = s.data.notes.clone()
             return true
+        }
+        if out is SaveOutcome.Conflict {
+            // A concurrent writer (e.g. the relay) advanced the disk revision. Perform a
+            // three-way merge against the last persisted snapshot and retry the CAS.
+            let report = load_workspace_report()
+            if report.health is .Corrupt { return false }
+            let disk = report.data
+            s.data.notes = merge_notes(s.base_notes.clone(), s.data.notes.clone(), disk.notes.clone())
+            s.base_notes = disk.notes.clone()
+            s.data.revision = disk.revision
+            attempt += 1u64
+        } else {
+            return false
         }
     }
     false
@@ -158,7 +164,9 @@ pub fn new_state() -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Rand
     let pwd = run_shell("pwd", ".")
     let cwd = if pwd.ok && pwd.output.trim().len() > 0 { pwd.output.trim().clone() } else { ".".clone() }
     let data = ensure_workspace()
-    let cmd_exists = std.sys.Fs.exists(COMMANDS_FILE) ?? false
+    let corrupt_workspace = workspace_health() is .Corrupt
+    let cmd_path = commands_path()
+    let cmd_exists = std.sys.Fs.exists(cmd_path) ?? false
     if !cmd_exists {
         let _ = save_command_catalog()  // Only create defaults when the catalog is missing
     }
@@ -194,7 +202,9 @@ pub fn new_state() -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Rand
     let alive = relay_identity_ok(pid)
     let mode: Mode = if buffers.len() > 0 { .Editor } else { .Terminal }
     let focus: Focus = if mode is .Editor { .Editor } else { .Command }
-    let status = if buffers.len() > 0 {
+    let status = if corrupt_workspace {
+        "Workspace files are corrupt and were preserved untouched. Run `sanguine recover --confirm` to archive them and reset.".clone()
+    } else if buffers.len() > 0 {
         "Sanguine workspace loaded. Tab focuses command bar · Ctrl+P for palette · F1 for help · Ctrl+1/2/3/4 to switch workspaces".clone()
     } else {
         "Welcome to Sanguine. Type /help or /open <path> to get started. All features work offline and are 100% local."
@@ -203,6 +213,7 @@ pub fn new_state() -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Rand
     for i in 0..data.history.len() {
         history_out.push(data.history[i].clone())
     }
+    let base_notes = data.notes.clone()
     AppState {
         cwd,
         files: list_dir("."),
@@ -218,12 +229,13 @@ pub fn new_state() -> AppState needs { std.sys.Fs, std.sys.Process, std.sys.Rand
         terminal_log: Vec.new(),
         terminal_scroll: 0u64,
         data,
+        base_notes,
         relay_running: alive,
         relay_port: 8787u16,
         relay_pid: if alive { pid } else { 0u64 },
         pair_code: pair,
         status: status,
-        status_ok: true,
+        status_ok: !corrupt_workspace,
         show_help: false,
         palette_open: false,
         palette_query: tui.TextInputState.single_line(),
@@ -525,26 +537,63 @@ fn add_note(mut s: AppState, text: str, task: bool) needs { std.sys.Fs, std.sys.
         set_status(mut s, "Usage: /note <text> or /todo <text>", false)
         return
     }
-    if s.data.notes.len() >= MAX_NOTES {
-        set_status(mut s, "Note limit reached (MAX_NOTES). Archive completed notes first.", false)
+    if visible_note_count(s.data.notes) >= MAX_NOTES {
+        set_status(mut s, "Note limit reached (MAX_NOTES). Delete old notes first.", false)
         return
     }
     if body.len() > MAX_NOTE_BYTES {
         set_status(mut s, "Note text exceeds MAX_NOTE_BYTES.", false)
         return
     }
-    let id = next_note_id(s.data.notes)
-    s.data.notes.push(Note { id, text: body, done: false, task })
+    let requested_id = next_note_id(s.data.notes)
+    s.data.notes.push(Note { id: requested_id, text: body.clone(), done: false, task, deleted: false })
     if !persist(mut s) {
         set_mode(mut s, .Notes)
-        set_status(mut s, "Note #$id added in memory, but persistence failed.", false)
+        set_status(mut s, "Note #$requested_id added in memory, but persistence failed.", false)
         return
+    }
+    // A concurrent creator may have claimed the same numeric id; the merge renumbers ours, so
+    // report the id that was actually persisted instead of the pre-merge suggestion.
+    let id = requested_id
+    let located = false
+    for i in 0..s.data.notes.len() {
+        let item = s.data.notes[i]
+        if !located && !item.deleted && item.text == body && item.task == task && item.id >= requested_id {
+            id = item.id
+            located = true
+        }
     }
     set_mode(mut s, .Notes)
     if task {
         set_status(mut s, "Task #$id added.", true)
     } else {
         set_status(mut s, "Note #$id captured.", true)
+    }
+}
+
+fn delete_note_cmd(mut s: AppState, raw: str) needs { std.sys.Fs, std.sys.Env } {
+    let arg = raw.trim()
+    if arg.len() == 0 {
+        set_mode(mut s, .Notes)
+        set_status(mut s, "Use /delete <id> to remove a note or task.", true)
+        return
+    }
+    match parse_task_id(arg) {
+        .Some(id) => {
+            let changed = delete_note(mut s.data.notes, id)
+            if changed {
+                if !persist(mut s) {
+                    set_mode(mut s, .Notes)
+                    set_status(mut s, "Deleted #$id in memory, but persistence failed.", false)
+                    return
+                }
+                set_mode(mut s, .Notes)
+                set_status(mut s, "Deleted #$id.", true)
+            } else {
+                set_status(mut s, "No note or task with id #$id.", false)
+            }
+        },
+        .None => set_status(mut s, "Task id must be a number, like /delete 2.", false),
     }
 }
 
@@ -674,7 +723,7 @@ fn remember_history(mut s: AppState, text: str) {
 fn history_prev(mut s: AppState) -> bool {
     if s.history.len() == 0 { return false }
     let pos = match s.history_pos {
-        .Some(p) => p,
+        .Some(p) => if p > 0u64 { p - 1u64 } else { 0u64 },
         .None => {
             s.history_draft = s.input.text()
             s.history.len() - 1u64
@@ -833,6 +882,7 @@ pub fn handle_command(mut s: AppState, raw: str) needs { std.sys.Fs, std.sys.Pro
         .Note => add_note(mut s, intent.arg, false),
         .Task => add_note(mut s, intent.arg, true),
         .Done => complete_task(mut s, intent.arg),
+        .Delete => delete_note_cmd(mut s, intent.arg),
         .Mode => match mode_from_name(intent.arg) {
             .Some(m) => {
                 set_mode(mut s, m)
@@ -1329,7 +1379,7 @@ fn draw_sidebar(s: AppState, mut v: tui.View<Msg>) {
         v.text("", tui.TextOptions {})
         v.text("BOARD", tui.TextOptions { foreground: th.quiet.foreground, bold: true })
         v.text("──────", tui.TextOptions { foreground: th.border })
-        let total = s.data.notes.len()
+        let total = visible_note_count(s.data.notes)
         let tasks = task_count(s.data.notes)
         let done = done_count(s.data.notes)
         v.text("notes $total · tasks $tasks", tui.TextOptions { foreground: th.text.foreground })
@@ -1509,7 +1559,7 @@ fn draw_terminal_pane(s: AppState, mut v: tui.View<Msg>) {
 
 fn draw_notes_pane(s: AppState, mut v: tui.View<Msg>) {
     let th = v.theme()
-    let total = s.data.notes.len()
+    let total = visible_note_count(s.data.notes)
     let tasks = task_count(s.data.notes)
     let done = done_count(s.data.notes)
     v.col(tui.Box { width: .Fill, height: .Fill, background: th.base }, { mut v =>
@@ -1531,6 +1581,7 @@ fn draw_notes_pane(s: AppState, mut v: tui.View<Msg>) {
         }, { mut v =>
             for i in 0..s.data.notes.len() {
                 let item = s.data.notes[i]
+                if item.deleted { continue }
                 let marker = if item.task {
                     if item.done { "[x]" } else { "[ ]" }
                 } else {
@@ -1549,7 +1600,7 @@ fn draw_notes_pane(s: AppState, mut v: tui.View<Msg>) {
                 v.end_rich(move g)
             }
         })
-        v.text("  /note <text>   /todo <text>   /done <id>   ·   persists in .sanguine/workspace.json", tui.TextOptions { foreground: th.quiet.foreground })
+        v.text("  /note <text>   /todo <text>   /done <id>   /delete <id>   ·   persists in .sanguine/workspace.json", tui.TextOptions { foreground: th.quiet.foreground })
     })
 }
 

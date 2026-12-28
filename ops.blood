@@ -48,7 +48,13 @@ pub fn load_file(path: str) -> FileLoad needs { std.sys.Fs } {
     if path.len() == 0 {
         return FileLoad { ok: false, text: "", message: "No file selected. Use /open <path> or /new <path>." }
     }
-    let bytes = try { std.sys.Fs.read_regular_bounded(path, MAX_FILE_BYTES + 1u64)? } catch { _ => 
+    let meta = try { std.sys.Fs.stat(path)? } catch { _ =>
+        return FileLoad { ok: false, text: "", message: "Could not read $path." }
+    }
+    if meta.len > MAX_FILE_BYTES {
+        return FileLoad { ok: false, text: "", message: "$path is larger than the 2 MiB editor limit." }
+    }
+    let bytes = try { std.sys.Fs.read_regular_bounded(path, MAX_FILE_BYTES + 1u64)? } catch { _ =>
         return FileLoad { ok: false, text: "", message: "Could not read $path." }
     }
     if bytes.len() > MAX_FILE_BYTES {
@@ -220,9 +226,10 @@ pub fn relay_html(data: WorkspaceData, active_file: str, active_text: str, files
     push_html_escaped(mut out, pair_code)
     std.text.push(mut out, "</span></header><main>")
 
-    let tasks = task_count(data.notes)
-    let done = done_count(data.notes)
-    let notes_count = data.notes.len() - tasks
+    let visible = visible_notes(data.notes)
+    let tasks = task_count(visible)
+    let done = done_count(visible)
+    let notes_count = visible.len() - tasks
     std.text.push(mut out, "<div class=\"grid\"><div class=\"card stat\"><strong>")
     push_int(mut out, notes_count)
     std.text.push(mut out, "</strong><span>notes</span></div><div class=\"card stat\"><strong>")
@@ -254,8 +261,8 @@ pub fn relay_html(data: WorkspaceData, active_file: str, active_text: str, files
 
     std.text.push(mut out, "<div class=\"card\"><b>Tasks</b>")
     let task_rows = 0u64
-    for i in 0..data.notes.len() {
-        let item = data.notes[i]
+    for i in 0..visible.len() {
+        let item = visible[i]
         if !item.task { continue }
         task_rows += 1u64
         if item.done {
@@ -273,8 +280,8 @@ pub fn relay_html(data: WorkspaceData, active_file: str, active_text: str, files
 
     std.text.push(mut out, "<div class=\"card\"><b>Notes</b>")
     let note_rows = 0u64
-    for i in 0..data.notes.len() {
-        let item = data.notes[i]
+    for i in 0..visible.len() {
+        let item = visible[i]
         if item.task { continue }
         note_rows += 1u64
         std.text.push(mut out, "<div class=\"row\"><span class=\"tag\">#")
@@ -348,14 +355,34 @@ pub fn shell_quote(s: str) -> str {
     out
 }
 
-pub const RELAY_PID_FILE: str = ".sanguine/relay.pid"
-/// Records the relay process's kernel start time, so PID-reuse can never trick Sanguine
-/// into killing an unrelated process that happened to recycle a stale relay PID.
-pub const RELAY_START_FILE: str = ".sanguine/relay.start"
+/// Path to the relay PID file, honoring `$SANGUINE_WORKSPACE_DIR`.
+pub fn relay_pid_path() -> str needs { std.sys.Env } {
+    "${workspace_dir()}/relay.pid"
+}
+
+/// Path to the relay kernel-start-time identity file, honoring `$SANGUINE_WORKSPACE_DIR`.
+/// Recording start time guarantees PID reuse can never trick Sanguine into killing an
+/// unrelated process that happened to recycle a stale relay PID.
+pub fn relay_start_path() -> str needs { std.sys.Env } {
+    "${workspace_dir()}/relay.start"
+}
+
+fn remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch { _ => false }
+}
+
+/// Removes the relay PID and identity files without touching any process.
+pub fn clear_relay_files() needs { std.sys.Fs, std.sys.Env } {
+    let _ = remove_quiet(relay_pid_path())
+    let _ = remove_quiet(relay_start_path())
+}
 
 /// Reads a previously recorded relay PID, if the file holds one.
-pub fn read_relay_pid() -> Option<u64> needs { std.sys.Fs } {
-    let raw = try { std.sys.Fs.read_text(RELAY_PID_FILE)? } catch { _ => return Option.None }
+pub fn read_relay_pid() -> Option<u64> needs { std.sys.Fs, std.sys.Env } {
+    let raw = try { std.sys.Fs.read_text(relay_pid_path())? } catch { _ => return Option.None }
     parse_task_id(raw.trim())
 }
 
@@ -367,15 +394,18 @@ pub fn process_alive(pid: u64) -> bool needs { std.sys.Process } {
 }
 
 /// Starts the detached HTTP relay child process and records its PID. Returns (ok, pid, detail).
-pub fn start_relay(port: u16) -> (bool, u64, str) needs { std.sys.Fs, std.sys.Process } {
+pub fn start_relay(port: u16) -> (bool, u64, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let dir = workspace_dir()
     let made = try {
-        std.sys.Fs.make_dir_all(WORKSPACE_DIR)?
+        std.sys.Fs.make_dir_all(dir)?
         true
     } catch { _ => false }
-    if !made { return (false, 0u64, "Could not create .sanguine directory.".clone()) }
+    if !made { return (false, 0u64, "Could not create workspace directory.".clone()) }
     let exe = try { std.sys.Process.self_path()? } catch { _ => "sanguine".clone() }
     let q = shell_quote(exe)
-    let script = "rm -f .sanguine/relay.pid; setsid $q relay --port ${port} </dev/null >/dev/null 2>&1 & echo $! > .sanguine/relay.pid"
+    let pid_file = relay_pid_path()
+    let qpid = shell_quote(pid_file)
+    let script = "rm -f $qpid; setsid $q relay --port ${port} </dev/null >/dev/null 2>&1 & echo $! > $qpid"
     let started = run_shell(script, ".")
     if !started.ok {
         return (false, 0u64, started.output)
@@ -384,7 +414,7 @@ pub fn start_relay(port: u16) -> (bool, u64, str) needs { std.sys.Fs, std.sys.Pr
     if pid == 0 { return (false, 0u64, "Relay did not report a PID.".clone()) }
     let health = run_shell("sleep 2.0 && kill -0 $pid", ".")
     if !health.ok {
-        let _ = run_shell("rm -f .sanguine/relay.pid", ".")
+        let _ = remove_quiet(pid_file)
         return (false, 0u64, "Relay exited immediately (port ${port} may be busy).".clone())
     }
     // Record kernel start time so a recycled PID can never be mistaken for our relay.
@@ -392,89 +422,120 @@ pub fn start_relay(port: u16) -> (bool, u64, str) needs { std.sys.Fs, std.sys.Pr
     (true, pid, "Relay listening on http://127.0.0.1:${port} (pair-gated).".clone())
 }
 
-/// Returns the kernel start time from /proc/<pid>/stat, field 22. 0 when unknown.
-pub fn proc_start_time(pid: u64) -> u64 needs { std.sys.Fs } {
-    if pid == 0 { return 0u64 }
-    let raw = try { std.sys.Fs.read_text("/proc/${pid}/stat")? } catch { _ => return 0u64 }
-    // /proc/<pid>/stat fields (1-indexed): pid, comm, state, ppid, pgrp, session, tty_nr, tpgid,
-    // flags, minflt, cminflt, majflt, cmajflt, utime, stime, cutime, cstime, priority, nice,
-    // itrealvalue, starttime (22nd field), vsize, rss, ...
-    // The comm field may contain parentheses, so we need to find where the comm field ends
-    let close_paren = 0;
+/// Parses field 22 (`starttime`) from the raw text of `/proc/<pid>/stat`.
+/// The comm field (field 2) is parenthesized and may itself contain spaces or `)`,
+/// so the parser anchors on the last `)` and counts whitespace-separated fields after it.
+pub fn parse_proc_stat_start_time(raw: str) -> u64 {
+    let close_paren = 0u64
+    let found = false
     for i in 0..raw.len() {
-        let c = raw.byte(i);
-        if c == ')' {
-            close_paren = i;
-            break;
+        if raw.byte(i) == ')' {
+            close_paren = i
+            found = true
         }
     }
-    if close_paren == 0 || close_paren + 2 > raw.len() {
-        return 0u64;
+    if !found { return 0u64 }
+    // Skip whitespace after `)`: the next token begins field 3 (`state`).
+    let p = close_paren + 1u64
+    let nraw = raw.len()
+    while p < nraw {
+        let b = raw.byte(p)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { p += 1u64 } else { break }
     }
-    let rest = raw[(close_paren + 2)..].clone();
-    let field_idx = 0u64;
-    let j = 0;
-    let f_start = 0;
-    let n = rest.len();
-    while j < n {
-        if rest.byte(j) == ' ' {
-            if field_idx == 20u64 {
-                // field 22 (starttime) is at f_start
-                let field_val = rest[f_start..j].trim();
-                let parsed = parse_task_id(field_val);
-                return parsed.unwrap_or(0u64);
+    if p >= nraw { return 0u64 }
+    let rest = raw[p..].clone()
+    let field_idx = 0u64
+    let f_start = 0u64
+    let i = 0u64
+    let n = rest.len()
+    while i < n {
+        let c = rest.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            if field_idx == 19u64 {
+                return parse_task_id(rest[f_start..i].trim()) ?? 0u64
             }
-            field_idx += 1;
+            field_idx += 1u64
+            while i + 1u64 < n {
+                let next = rest.byte(i + 1u64)
+                if next == ' ' || next == '\t' || next == '\n' || next == '\r' {
+                    i += 1u64
+                } else {
+                    break
+                }
+            }
+            f_start = i + 1u64
         }
-        j += 1;
+        i += 1u64
     }
-    // Check the last field (field 22)
-    if field_idx == 20u64 {
-        let field_val = rest[f_start..].trim();
-        let parsed = parse_task_id(field_val);
-        return parsed.unwrap_or(0u64);
+    if field_idx == 19u64 {
+        return parse_task_id(rest[f_start..].trim()) ?? 0u64
     }
     0u64
 }
 
+/// Returns the kernel start time from /proc/<pid>/stat, field 22. 0 when unknown.
+pub fn proc_start_time(pid: u64) -> u64 needs { std.sys.Fs } {
+    if pid == 0 { return 0u64 }
+    let raw = try { std.sys.Fs.read_text("/proc/${pid}/stat")? } catch { _ => return 0u64 }
+    parse_proc_stat_start_time(raw)
+}
+
 /// Records the relay's process identity (start time) next to its PID.
-pub fn record_relay_identity(pid: u64) -> bool needs { std.sys.Fs } {
+pub fn record_relay_identity(pid: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
     let start = proc_start_time(pid)
     try {
-        std.sys.Fs.write_atomic(RELAY_START_FILE, "${start}")?
+        std.sys.Fs.make_dir_all(workspace_dir())?
+        std.sys.Fs.write_atomic(relay_start_path(), "${start}")?
         true
     } catch { _ => false }
 }
 
 /// Whether the live process behind `pid` still matches the recorded identity.
-pub fn relay_identity_ok(pid: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+pub fn relay_identity_ok(pid: u64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if pid == 0 { return false }
     if !process_alive(pid) { return false }
-    let recorded_raw = try { std.sys.Fs.read_text(RELAY_START_FILE)? } catch { _ => return false }
+    let recorded_raw = try { std.sys.Fs.read_text(relay_start_path())? } catch { _ => return false }
     let recorded = parse_task_id(recorded_raw.trim()) ?? 0u64
     if recorded == 0u64 { return false }
     proc_start_time(pid) == recorded
 }
 
 /// Clears a stale relay PID file left by a dead process, verifying identity first.
-pub fn clear_stale_relay_pid() needs { std.sys.Fs, std.sys.Process } {
+pub fn clear_stale_relay_pid() needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let pid = read_relay_pid() ?? 0u64
     if pid > 0 && !relay_identity_ok(pid) {
-        let _ = run_shell("rm -f .sanguine/relay.pid .sanguine/relay.start", ".")
+        clear_relay_files()
     }
 }
 
 /// Stops a relay child by PID, verifies identity first, waits briefly for exit, escalates
 /// if needed, and clears the PID/start files.
-pub fn stop_relay(pid: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+pub fn stop_relay(pid: u64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if pid == 0 { return false }
     // Fail closed: if PID identity doesn't match the recorded relay start time, do NOT kill
     // (the PID may have been recycled for an unrelated process).
     if !relay_identity_ok(pid) {
-        let _ = run_shell("rm -f .sanguine/relay.pid .sanguine/relay.start", ".")
+        clear_relay_files()
         return false
     }
-    let script = "kill $pid 2>/dev/null || true; i=0; while kill -0 $pid 2>/dev/null && [ $$i -lt 40 ]; do sleep 0.05; i=$$((i+1)); done; kill -9 $pid 2>/dev/null || true; rm -f .sanguine/relay.pid .sanguine/relay.start"
-    let r = run_shell(script, ".")
-    r.ok
+    let _ = run_shell("kill ${pid} 2>/dev/null || true", ".")
+    let i = 0u64
+    while i < 40u64 && process_alive(pid) {
+        let _ = run_shell("sleep 0.05", ".")
+        i += 1u64
+    }
+    if process_alive(pid) {
+        // Re-verify identity immediately before escalation. Even if the PID is recycled while
+        // we wait, the kernel start time check prevents killing an unrelated process.
+        if relay_identity_ok(pid) {
+            let _ = run_shell("kill -9 ${pid} 2>/dev/null || true", ".")
+            let j = 0u64
+            while j < 20u64 && process_alive(pid) {
+                let _ = run_shell("sleep 0.05", ".")
+                j += 1u64
+            }
+        }
+    }
+    clear_relay_files()
+    !process_alive(pid)
 }

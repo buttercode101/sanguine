@@ -83,3 +83,209 @@ test "move line at boundaries is a no-op" {
     assert down_out == text
     assert down_at == 8u64
 }
+
+test "line bounds cover empty, trailing newline, and out-of-range lines" {
+    assert line_bounds("", 0u64) == (0u64, 0u64)
+    assert line_bounds("", 5u64) == (0u64, 0u64)
+    let trailing = "one\ntwo\n"
+    assert line_count(trailing) == 3
+    assert line_bounds(trailing, 0u64) == (0u64, 3u64)
+    assert line_bounds(trailing, 1u64) == (4u64, 7u64)
+    assert line_bounds(trailing, 2u64) == (8u64, 8u64)
+    assert line_bounds(trailing, 9u64) == (8u64, 8u64)
+    assert line_bounds("no-newline", 0u64) == (0u64, 10u64)
+    assert line_bounds("no-newline", 1u64) == (10u64, 10u64)
+}
+
+test "cursor line and column clamp pointers beyond document end" {
+    let text = "ab\ncdé"
+    assert cursor_line(text, 0u64) == 0u64
+    assert cursor_col(text, 0u64) == 0u64
+    assert cursor_line(text, 3u64) == 1u64
+    assert cursor_col(text, 3u64) == 0u64
+    assert cursor_line(text, 999u64) == 1u64
+    assert cursor_col(text, 999u64) == 4u64
+    assert cursor_col("abc", 1u64) == 1u64
+}
+
+test "insert and delete clamp offsets safely and preserve UTF-8 code points" {
+    assert insert_text("abc", 99u64, "!") == "abc!"
+    assert insert_text("aé", 1u64, "X") == "aXé"
+    let (back, at) = remove_before("aé", 3u64)
+    assert back == "a"
+    assert at == 1u64
+    let (none, zero) = remove_before("abc", 0u64)
+    assert none == "abc"
+    assert zero == 0u64
+    let (clamped, end_at) = remove_before("abc", 99u64)
+    assert clamped == "ab"
+    assert end_at == 2u64
+    assert remove_at("aé", 1u64) == "a"
+    assert remove_at("aé", 0u64) == "é"
+    assert remove_at("abc", 99u64) == "abc"
+    assert remove_at("", 0u64) == ""
+}
+
+test "left and right movement steps over whole UTF-8 scalars" {
+    let text = "aé中🙂b"
+    let p1 = move_right(text, 0u64)
+    assert p1 == 1u64
+    let p2 = move_right(text, p1)
+    assert p2 == 3u64
+    let p3 = move_right(text, p2)
+    assert p3 == 6u64
+    let p4 = move_right(text, p3)
+    assert p4 == 10u64
+    let p5 = move_right(text, p4)
+    assert p5 == 11u64
+    assert move_right(text, 11u64) == 11u64
+    assert move_left(text, p4) == p3
+    assert move_left(text, p3) == p2
+    assert move_left(text, p2) == p1
+    assert move_left(text, p1) == 0u64
+    assert move_left(text, 0u64) == 0u64
+    assert move_right(text, 999u64) == 11u64
+}
+
+test "home and end jump to current line boundaries" {
+    let text = "alpha\nbeta\ngamma"
+    assert move_home(text, 8u64) == 6u64
+    assert move_end(text, 8u64) == 10u64
+    assert move_home(text, 0u64) == 0u64
+    assert move_end(text, 16u64) == 16u64
+    let text2 = "alpha\nbeta"
+    assert move_home(text2, 5u64) == 0u64
+    assert move_end(text2, 5u64) == 5u64
+}
+
+test "vertical movement clamps short lines and boundaries" {
+    let text = "abcdef\nxy\nabcdef"
+    assert move_down(text, 5u64) == 9u64 // clamp to end of short line
+    assert move_up(text, 0u64) == 0u64
+    let last = move_down(text, 3u64)
+    assert cursor_line(text, last) == 1u64
+    assert cursor_col(text, last) == 2u64
+    let end = move_down("one\ntwo", 3u64)
+    assert end == 7u64
+    assert move_up("one\ntwo", 4u64) == 0u64
+}
+
+test "word navigation skips punctuation, whitespace, and UTF-8 words" {
+    let text = "foo, bar_9!  élan  end"
+    assert move_word_right(text, 0u64) == 3u64 // end of "foo"
+    assert move_word_right(text, 3u64) == 10u64 // skip punctuation/space then traverse next word
+    assert move_word_right(text, 5u64) == 10u64 // end of "bar_9"
+    assert move_word_left(text, 12u64) == 5u64 // start of "bar_9"
+    assert move_word_left(text, 6u64) == 5u64 // inside current word
+    let tail = move_word_left(text, text.len())
+    assert tail == 20u64 // start of "end"
+    assert move_word_right(text, text.len()) == text.len()
+    assert move_word_left(text, 0u64) == 0u64
+    let (out, at) = remove_word_before("alpha beta", 10u64)
+    assert out == "alpha "
+    assert at == 6u64
+    let (noop, zero) = remove_word_before("abc", 0u64)
+    assert noop == "abc"
+    assert zero == 0u64
+    assert remove_word_at("alpha beta", 6u64) == "alpha "
+    assert remove_word_at("alpha beta", 0u64) == " beta"
+    assert remove_word_at("alpha", 99u64) == "alpha"
+}
+
+test "indent_at captures leading spaces and tabs only" {
+    let text = "  alpha\n\tbeta\n    gamma\nnoindent"
+    assert indent_at(text, 4u64) == "  "
+    assert indent_at(text, 9u64) == "\t"
+    assert indent_at(text, 15u64) == "    "
+    assert indent_at(text, 24u64) == ""
+    assert indent_at("", 0u64) == ""
+}
+
+test "goto_line maps 1-based lines and clamps beyond the document" {
+    let text = "one\ntwo\nthree"
+    assert goto_line(text, 0u64) == 0u64
+    assert goto_line(text, 1u64) == 0u64
+    assert goto_line(text, 2u64) == 4u64
+    assert goto_line(text, 3u64) == 8u64
+    assert goto_line(text, 99u64) == 13u64
+    assert goto_line("", 2u64) == 0u64
+}
+
+test "find_from handles misses, offsets, and empty needles" {
+    let text = "banana bandana"
+    assert find_from(text, "ban", 0u64) == .Some(0u64)
+    assert find_from(text, "ban", 1u64) == .Some(7u64)
+    assert find_from(text, "ban", 8u64) == .None
+    assert find_from(text, "zzz", 0u64) == .None
+    assert find_from(text, "", 0u64) == .None
+    assert find_from(text, "banana bandana!", 0u64) == .None
+    assert find_from(text, "ana", 999u64) == .None
+    assert find_from("é", "é", 0u64) == .Some(0u64)
+}
+
+test "split_lines keeps empty trailing line and handles empty input" {
+    assert split_lines("").len() == 1u64
+    assert split_lines("")[0] == ""
+    assert split_lines("\n").len() == 2u64
+    assert split_lines("\n")[0] == ""
+    assert split_lines("\n")[1] == ""
+    let parts = split_lines("a\n\nb")
+    assert parts.len() == 3u64
+    assert parts[1] == ""
+    assert parts[2] == "b"
+}
+
+test "language_for is case-insensitive and covers common extensions" {
+    assert language_for("SRC/MAIN.BLOOD") == "blood"
+    assert language_for("x.rs") == "rust"
+    assert language_for("x.json") == "json"
+    assert language_for("x.md") == "generic"
+    assert language_for("x.sh") == "shell"
+    assert language_for("x.tsx") == "webscript"
+    assert language_for("x.cpp") == "c"
+    assert language_for("x.sql") == "sql"
+    assert language_for("x.YAML") == "config"
+    assert language_for("x.go") == "go"
+    assert language_for("x.csv") == "plain"
+    assert language_for("x.unknown") == "plain"
+    assert language_for("Makefile") == "plain"
+}
+
+test "duplicate and delete line handle single, last, and empty documents" {
+    let (single, at) = duplicate_line("", 0u64)
+    assert single == "\n"
+    assert at == 1u64
+    let (last_dup, last_at) = duplicate_line("alpha\nbeta", 8u64)
+    assert last_dup == "alpha\nbeta\nbeta"
+    assert last_at > 12u64
+    let (only_del, only_at) = delete_line("only", 2u64)
+    assert only_del == ""
+    assert only_at == 0u64
+    let (last_del, last_del_at) = delete_line("alpha\nbeta", 8u64)
+    assert last_del == "alpha"
+    assert last_del_at == 5u64
+    let (first_del, first_at) = delete_line("alpha\nbeta", 1u64)
+    assert first_del == "beta"
+    assert first_at == 0u64
+    let (empty_del, empty_at) = delete_line("", 0u64)
+    assert empty_del == ""
+    assert empty_at == 0u64
+}
+
+test "move_line preserves content, trailing newline, and cursor column" {
+    let text = "one\ntwo\nthree\n"
+    let (down, at) = move_line(text, 1u64, false)
+    assert down == "two\none\nthree\n"
+    assert at == 5u64 // col 1 now on line "one" at offset 4
+    let (up, at_up) = move_line(text, 5u64, true)
+    assert up == "two\none\nthree\n"
+    assert at_up == 1u64 // col 1 on line "two" at offset 0
+    let (last_up, last_at) = move_line(text, 9u64, true)
+    assert last_up == "one\nthree\ntwo\n"
+    assert last_at == 5u64
+    let (top_up, top_at) = move_line(text, 2u64, true)
+    assert top_up == text
+    assert top_at == 2u64
+    let (blank_up, _) = move_line(text, 14u64, true)
+    assert blank_up == "one\ntwo\n\nthree"
+}

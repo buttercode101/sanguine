@@ -27,7 +27,7 @@ pub fn workspace_pair_code(data: WorkspaceData) -> str {
 /// echo the relay credential back (the client already proved knowledge of it).
 fn redact_pair_code(data: WorkspaceData) -> WorkspaceData {
     WorkspaceData {
-        notes: data.notes.clone(),
+        notes: visible_notes(data.notes),
         active_file: data.active_file.clone(),
         theme_light: data.theme_light,
         pair_code: "",
@@ -147,6 +147,63 @@ fn unauthorized_json() -> http.Response {
         .with_header("Cache-Control", "no-store")
 }
 
+/// Applies a validated write payload to the snapshot `data` using compare-and-swap. Returns the
+/// HTTP response: 200 with a redacted workspace snapshot, 400 for invalid input, 409 when another
+/// writer advanced the revision, 429 at the visible-note limit, or 500 if persistence fails.
+/// Kept public so conflict handling and validation can be exercised without racing HTTP requests.
+pub fn relay_write_response(data: WorkspaceData, payload: WritePayload) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    if payload.text.len() > MAX_NOTE_BYTES {
+        return harden(http.Response.text(413u16, "{\"error\":\"note text too large\",\"limit\":65536}").with_content_type("application/json; charset=utf-8"))
+    }
+    if payload.text.trim().len() == 0 {
+        return harden(http.Response.text(400u16, "{\"error\":\"note text required\"}").with_content_type("application/json; charset=utf-8"))
+    }
+    // Tombstones are internal merge metadata and must not consume the user's note capacity.
+    if visible_note_count(data.notes) >= MAX_NOTES {
+        return harden(http.Response.text(429u16, "{\"error\":\"note limit reached\"}").with_content_type("application/json; charset=utf-8"))
+    }
+    // Compute next note id (max id + 1), including tombstones so deleted ids are never reused.
+    let notes = data.notes.clone()
+    let next_id = 1u64
+    for i in 0..notes.len() {
+        if notes[i].id >= next_id {
+            next_id = notes[i].id + 1u64
+        }
+    }
+    match payload.action {
+        "note" => {
+            notes.push(Note { id: next_id, text: payload.text.clone(), done: false, task: false, deleted: false })
+        },
+        "task" => {
+            notes.push(Note { id: next_id, text: payload.text.clone(), done: false, task: true, deleted: false })
+        },
+        _ => return harden(http.Response.text(400u16, "{\"error\":\"unknown action\",\"hint\":\"use note or task\"}").with_content_type("application/json; charset=utf-8")),
+    }
+    let updated = WorkspaceData {
+        notes: notes,
+        active_file: data.active_file.clone(),
+        theme_light: data.theme_light,
+        pair_code: data.pair_code.clone(),
+        open_files: data.open_files.clone(),
+        history: data.history.clone(),
+        version: WORKSPACE_VERSION,
+        revision: data.revision,
+    }
+    let saved = save_workspace_cas(updated, data.revision)
+    if saved is SaveOutcome.Conflict {
+        return harden(http.Response.text(409u16, "{\"error\":\"revision conflict\",\"hint\":\"workspace changed concurrently, reload and retry\"}").with_content_type("application/json; charset=utf-8"))
+    }
+    if !save_succeeded(saved) {
+        return harden(http.Response.text(500u16, "{\"error\":\"write failed\"}").with_content_type("application/json; charset=utf-8"))
+    }
+    // Update revision for response (CAS writes revision+1)
+    updated.revision = data.revision + 1u32
+    // Redact pair code from response to prevent credential leakage in logs or screenshots.
+    let redacted = redact_pair_code(updated)
+    let body = std.json.encode_pretty(redacted)
+    harden(http.Response.text(200u16, body).with_content_type("application/json; charset=utf-8"))
+}
+
 /// Tiny HTTP relay that exposes a pair-code-gated live workspace dashboard from disk. Every
 /// request re-reads `.sanguine/workspace.json`, so saved edits appear on refresh without IPC.
 /// Plain HTTP only; TLS is intentionally out of scope.
@@ -214,7 +271,7 @@ layer RelayApp: http.App needs { std.sys.Fs, std.sys.Env } {
                 if !authed {
                     return harden(unauthorized_json())
                 }
-                let notes = std.json.encode_pretty(data.notes)
+                let notes = std.json.encode_pretty(visible_notes(data.notes))
                 harden(http.Response.text(200u16, notes).with_content_type("application/json; charset=utf-8"))
             },
             5u32 => {
@@ -244,54 +301,7 @@ layer RelayApp: http.App needs { std.sys.Fs, std.sys.Env } {
                 }
                 // Parse the JSON body into a WritePayload.
                 let payload = try { std.json.decode_bytes<WritePayload>(body_bytes)? } catch { _ => return harden(http.Response.text(400u16, "{\"error\":\"bad json\"}").with_content_type("application/json; charset=utf-8")) }
-                // Input validation (Finding 5).
-                if payload.text.len() > MAX_NOTE_BYTES {
-                    return harden(http.Response.text(413u16, "{\"error\":\"note text too large\",\"limit\":65536}").with_content_type("application/json; charset=utf-8"))
-                }
-                if data.notes.len() >= MAX_NOTES {
-                    return harden(http.Response.text(429u16, "{\"error\":\"note limit reached\"}").with_content_type("application/json; charset=utf-8"))
-                }
-                // Compute next note id (max id + 1).
-                let notes = data.notes.clone()
-                let next_id = 1u64
-                for i in 0..notes.len() {
-                    if notes[i].id >= next_id {
-                        next_id = notes[i].id + 1u64
-                    }
-                }
-                match payload.action {
-                    "note" => {
-                        notes.push(Note { id: next_id, text: payload.text.clone(), done: false, task: false })
-                    },
-                    "task" => {
-                        notes.push(Note { id: next_id, text: payload.text.clone(), done: false, task: true })
-                    },
-                    _ => return harden(http.Response.text(400u16, "{\"error\":\"unknown action\",\"hint\":\"use note or task\"}").with_content_type("application/json; charset=utf-8")),
-                }
-                // Persist and respond with the updated workspace.
-                let updated = WorkspaceData {
-                    notes: notes,
-                    active_file: data.active_file.clone(),
-                    theme_light: data.theme_light,
-                    pair_code: data.pair_code.clone(),
-                    open_files: data.open_files.clone(),
-                    history: data.history.clone(),
-                    version: WORKSPACE_VERSION,
-                    revision: data.revision,
-                }
-                let saved = save_workspace_cas(updated, data.revision)
-                if saved is SaveOutcome.Conflict {
-                    return harden(http.Response.text(409u16, "{\"error\":\"revision conflict\",\"hint\":\"workspace changed concurrently, reload and retry\"}").with_content_type("application/json; charset=utf-8"))
-                }
-                if !save_succeeded(saved) {
-                    return harden(http.Response.text(500u16, "{\"error\":\"write failed\"}").with_content_type("application/json; charset=utf-8"))
-                }
-                // Update revision for response (CAS writes revision+1)
-                updated.revision = data.revision + 1u32
-                // Redact pair code from response to prevent credential leakage in logs or screenshots.
-                let redacted = redact_pair_code(updated)
-                let body = std.json.encode_pretty(redacted)
-                harden(http.Response.text(200u16, body).with_content_type("application/json; charset=utf-8"))
+                harden(relay_write_response(data, payload))
             },
             _ => harden(http.Response.status(404u16)),
         }

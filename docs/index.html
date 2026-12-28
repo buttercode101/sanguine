@@ -64,7 +64,11 @@
       border-bottom: 1px solid var(--border);
       position: sticky; top: 0; z-index: 40;
       backdrop-filter: blur(10px);
+      overflow-x: auto; scrollbar-width: none;
+      -webkit-overflow-scrolling: touch;
     }
+    nav::-webkit-scrollbar { display: none; }
+    nav a, nav .logo { flex: 0 0 auto; white-space: nowrap; }
     nav .logo { font-weight: 800; letter-spacing: .14em; font-size: 15px; color: var(--accent); }
     nav .spacer { flex: 1; }
     nav a { font-size: 13px; color: var(--muted); border-bottom: 2px solid transparent; padding-bottom: 4px; transition: color .2s, border-color .2s; }
@@ -142,6 +146,7 @@
       transform: translateY(-6px); border-color: var(--accent); box-shadow: var(--shadow);
     }
     .card:hover::before { opacity: .6; }
+    .card:focus-within { transform: translateY(-4px); border-color: var(--accent); }
     .card .chip {
       display: inline-block; font-size: 10px; letter-spacing: .1em; text-transform: uppercase;
       color: var(--green); background: #0c2014; border: 1px solid #223023; border-radius: 6px;
@@ -163,7 +168,11 @@
       border-radius: 10px; padding: 11px 14px; font-size: 13px;
       transition: var(--transition);
     }
-    .sc:hover { border-color: var(--blue); background: var(--bg-soft); transform: translateX(4px); }
+    .sc:hover, .sc:focus-within { border-color: var(--blue); background: var(--bg-soft); transform: translateX(4px); }
+    @media (hover: none) {
+      .card:hover, .sc:hover, .btn:hover { transform: none; }
+      .card:hover { box-shadow: none; }
+    }
     .sc kbd {
       background: var(--code); border: 1px solid #2a3854; border-bottom-width: 2px;
       border-radius: 7px; padding: 2.5px 9px; color: var(--gold); font-size: 12.5px;
@@ -377,7 +386,7 @@
     </div>
     <div class="badge-row">
       <span class="badge">single static binary</span>
-      <span class="badge">27 passing tests</span>
+      <span class="badge">162 passing tests</span>
       <span class="badge">48-bit pair-code entropy</span>
       <span class="badge">offline by design</span>
     </div>
@@ -421,8 +430,9 @@
           <p>A persistent local board for everything on your mind.</p>
           <ul>
             <li><kbd>/note</kbd> capture &middot; <kbd>/todo</kbd> tasks &middot; <kbd>/done</kbd> toggle</li>
-            <li>Atomic JSON persistence with backup recovery</li>
-            <li>Survives crashes via mirrored <code>.bak</code></li>
+            <li><kbd>/delete</kbd> tombstones items safely for concurrent merges</li>
+            <li>Atomic JSON persistence with locked compare-and-swap</li>
+            <li>Survives crashes via mirrored <code>.bak</code> and explicit recovery</li>
             <li>Counts and completion state in the sidebar</li>
           </ul>
         </div>
@@ -433,7 +443,8 @@
           <ul>
             <li>High-entropy <code>SANG-XXXX-XXXX-XXXX</code> pair codes</li>
             <li>Live dashboard: active file, tasks, notes, files</li>
-            <li><code>/snapshot.json</code> machine-readable state</li>
+            <li>JSON API: state, notes, files, and pair-gated writes</li>
+            <li>Localhost by default; opt-in <code>--lan</code> binding</li>
             <li>Hardened headers: CSP, nosniff, frame-deny</li>
             <li><code>/health</code> endpoint for liveness probes</li>
           </ul>
@@ -482,6 +493,8 @@
         <div class="sc"><kbd>Ctrl+Left/Right</kbd><span>Move by word</span></div>
         <div class="sc"><kbd>Ctrl+Backspace</kbd><span>Delete word before cursor</span></div>
         <div class="sc"><kbd>Alt+Left/Right</kbd><span>Cycle open buffers</span></div>
+        <div class="sc"><kbd>Alt+Up/Down</kbd><span>Move current line up / down</span></div>
+        <div class="sc"><kbd>Ctrl+Shift+K</kbd><span>Delete current line</span></div>
         <div class="sc"><kbd>Alt+W</kbd><span>Close active buffer</span></div>
         <div class="sc"><kbd>Up/Down</kbd><span>Recall command history</span></div>
         <div class="sc"><kbd>Esc</kbd><span>Clear bar / close overlays</span></div>
@@ -498,7 +511,7 @@
         <p>Numbers from the current tree &mdash; the suite ships green.</p>
       </div>
       <div class="stats">
-        <div class="stat"><strong>27</strong><span>passing tests</span></div>
+        <div class="stat"><strong>162</strong><span>passing tests</span></div>
         <div class="stat"><strong>0</strong><span>failures</span></div>
         <div class="stat"><strong>30+</strong><span>highlighted languages</span></div>
         <div class="stat"><strong>120s</strong><span>shell timeout cap</span></div>
@@ -545,15 +558,18 @@
       <div class="quickstart">
         <div class="cm"># launch the TUI workspace</div>
         <div><span class="k">$</span> cd your-project && /path/to/sanguine</div>
-        <div class="cm"># health-check the workspace</div>
+        <div class="cm"># read-only health check (non-zero on problems)</div>
         <div><span class="k">$</span> sanguine doctor</div>
-        <div class="cm"># print the pair code / JSON snapshot</div>
+        <div class="cm"># print the pair code / redacted JSON snapshot</div>
         <div><span class="k">$</span> sanguine pair</div>
         <div><span class="k">$</span> sanguine snapshot</div>
-        <div class="cm"># serve the pair-gated relay dashboard</div>
+        <div><span class="k">$</span> sanguine snapshot --redacted</div>
+        <div class="cm"># serve the pair-gated relay (localhost by default)</div>
         <div><span class="k">$</span> sanguine relay --port 8787</div>
+        <div class="cm"># archive corrupt workspace files and reset</div>
+        <div><span class="k">$</span> sanguine recover --confirm</div>
         <div class="cm"># inside the TUI</div>
-        <div><span class="s">/help</span> &nbsp;<span class="s">/open main.blood</span> &nbsp;<span class="s">/todo ship it</span> &nbsp;<span class="s">/share</span></div>
+        <div><span class="s">/help</span> &nbsp;<span class="s">/open main.blood</span> &nbsp;<span class="s">/todo ship it</span> &nbsp;<span class="s">/delete 2</span> &nbsp;<span class="s">/share</span></div>
       </div>
     </div>
   </section>

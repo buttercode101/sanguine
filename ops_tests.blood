@@ -1,5 +1,10 @@
 namespace sanguine
 
+fn sample_stat(state: str, tail: str) -> str {
+    // field 3 is `state`; field 22 (`starttime`) is index 19 after `)`.
+    "1234 (sanguine) $state $tail"
+}
+
 test "workspace data round trips through JSON" {
     let notes = Vec.new<Note>()
     notes.push(Note { id: 1, text: "ship it", done: false })
@@ -34,16 +39,199 @@ test "shell runner captures output and status" {
     }
 }
 
-test "file helpers save and load text" {
+test "shell runner handles command failure" {
     provide { std.sys.Host } {
-        let dir = std.test.TempDir.with_prefix("sanguine")?
+        let bad = run_shell("exit 3", ".")
+        assert !bad.ok
+        assert bad.exit_code == 3
+        let nonexistent = run_shell("command_that_does_not_exist_xyz", ".")
+        assert !nonexistent.ok
+    }
+}
+
+test "shell runner captures stdout and stderr combined" {
+    provide { std.sys.Host } {
+        let out = run_shell("printf 'out' ; printf 'err' >&2", ".")
+        assert out.output == "out\nerr"
+        assert out.ok
+    }
+}
+
+test "shell runner reports no-output commands with status detail" {
+    provide { std.sys.Host } {
+        let quiet = run_shell("true", ".")
+        assert quiet.ok
+        assert quiet.output.contains("no output")
+        assert quiet.output.contains("exit 0")
+    }
+}
+
+test "shell quote escapes quotes and spaces" {
+    assert shell_quote("") == "''"
+    assert shell_quote("abc") == "'abc'"
+    assert shell_quote("a b") == "'a b'"
+    assert shell_quote("it's") == "'it'\\''s'"
+}
+
+test "file helpers save and load text" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let dir = std.test.TempDir.with_prefix("sanguine-ops-")?
         defer std.test.TempDir.close_quiet(move dir)
-        let path = dir.join("note.txt")?
+        let path = std.path.join(dir.path(), "note.txt")
         let saved = save_file(path, "hello relay\n")
         assert saved.ok
         let loaded = load_file(path)
         assert loaded.ok
         assert loaded.text == "hello relay\n"
+    }
+}
+
+test "file helpers create parent directories atomically" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let dir = std.test.TempDir.with_prefix("sanguine-ops-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "nested/deeper/file.txt")
+        let saved = save_file(path, "nested content")
+        assert saved.ok
+        let loaded = load_file(path)
+        assert loaded.ok
+        assert loaded.text == "nested content"
+    }
+}
+
+test "file helpers reject empty and missing paths" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let dir = std.test.TempDir.with_prefix("sanguine-ops-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let empty_save = save_file("", "x")
+        assert !empty_save.ok
+        let empty_load = load_file("")
+        assert !empty_load.ok
+        let missing = load_file(std.path.join(dir.path(), "does-not-exist.txt"))
+        assert !missing.ok
+        assert missing.message.contains("Could not read")
+    }
+}
+
+test "file loader enforces the 2 MiB limit" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let dir = std.test.TempDir.with_prefix("sanguine-ops-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "big.txt")
+        let big = std.text.with_capacity(MAX_FILE_BYTES + 1u64)
+        let chunk = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        let i = 0u64
+        while i <= MAX_FILE_BYTES {
+            std.text.push(mut big, chunk)
+            i += chunk.len()
+        }
+        std.sys.Fs.write_atomic(path, big)?
+        let loaded = load_file(path)
+        assert !loaded.ok
+        assert loaded.message.contains("larger than")
+    }
+}
+
+test "preview_lines trims lines and preserves UTF-8 boundaries" {
+    let (by_lines, clipped_lines) = preview_lines("a\nb\nc\nd", 2u64, 100u64)
+    assert by_lines == "a\nb"
+    assert clipped_lines
+    let (by_bytes, clipped_bytes) = preview_lines("éé", 10u64, 3u64)
+    assert by_bytes == "é"
+    assert clipped_bytes
+    let (whole, not_clipped) = preview_lines("short", 10u64, 100u64)
+    assert whole == "short"
+    assert !not_clipped
+}
+
+test "list_dir lists directories first and skips state directories" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let dir = std.test.TempDir.with_prefix("sanguine-ops-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all(std.path.join(dir.path(), "src"))?
+        std.sys.Fs.make_dir_all(std.path.join(dir.path(), ".sanguine"))?
+        std.sys.Fs.make_dir_all(std.path.join(dir.path(), ".git"))?
+        std.sys.Fs.write_atomic(std.path.join(dir.path(), "z.txt"), "z")?
+        std.sys.Fs.write_atomic(std.path.join(dir.path(), "a.txt"), "a")?
+        let entries = list_dir(dir.path())
+        assert entries.len() == 3u64
+        assert entries[0].kind is .Dir
+        assert entries[0].name == "src"
+        assert entries[1].kind is .File
+        assert entries[1].name == "a.txt"
+        assert entries[2].name == "z.txt"
+    }
+}
+
+test "proc stat parser extracts field 22 starttime" {
+    let stat = sample_stat("S", "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 998877 21 22")
+    assert parse_proc_stat_start_time(stat) == 998877u64
+}
+
+test "proc stat parser anchors on the last close paren for tricky comm names" {
+    let stat = "99 (my ) weird (proc) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 424242 20"
+    assert parse_proc_stat_start_time(stat) == 424242u64
+    let spaced = "99 (name with spaces) S   1   2   3   4   5   6   7   8   9   10   11   12   13   14   15   16   17   18   555 20"
+    assert parse_proc_stat_start_time(spaced) == 555u64
+}
+
+test "proc stat parser rejects malformed input" {
+    assert parse_proc_stat_start_time("") == 0u64
+    assert parse_proc_stat_start_time("no parentheses at all") == 0u64
+    assert parse_proc_stat_start_time("12 (short) S 1 2 3") == 0u64
+    let stat = sample_stat("S", "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 notnum 21")
+    assert parse_proc_stat_start_time(stat) == 0u64
+}
+
+test "proc_start_time reads live pid and safely handles missing pids" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let pid = std.sys.Process.pid().to_u64()
+        assert proc_start_time(pid) > 0u64
+        assert proc_start_time(0u64) == 0u64
+        assert proc_start_time(999999999u64) == 0u64
+    }
+}
+
+test "relay paths honor the workspace override and clear files" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let dir = std.test.TempDir.with_prefix("sanguine-ops-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", dir.path().clone())
+        assert relay_pid_path() == "${dir.path()}/relay.pid"
+        assert relay_start_path() == "${dir.path()}/relay.start"
+        std.sys.Fs.make_dir_all(dir.path())?
+        std.sys.Fs.write_atomic(relay_pid_path(), "4242")?
+        std.sys.Fs.write_atomic(relay_start_path(), "999")?
+        assert read_relay_pid() is .Some(4242u64)
+        clear_relay_files()
+        assert read_relay_pid() is .None
+        assert !(std.sys.Fs.exists(relay_pid_path()) ?? false)
+        assert !(std.sys.Fs.exists(relay_start_path()) ?? false)
+    }
+}
+
+test "relay identity records process start time and rejects recycled pids" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.with_prefix("sanguine-ops-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", dir.path().clone())
+        let pid = std.sys.Process.pid().to_u64()
+        assert !relay_identity_ok(pid)
+        assert record_relay_identity(pid)
+        assert relay_identity_ok(pid)
+        std.sys.Fs.write_atomic(relay_pid_path(), std.text.show(pid))?
+        clear_stale_relay_pid()
+        let read_back = match read_relay_pid() {
+            .Some(value) => value,
+            .None => 0u64,
+        }
+        assert read_back == pid
+        // A mismatched start time means the PID was recycled: identity must fail closed.
+        std.sys.Fs.write_atomic(relay_start_path(), "1")?
+        assert !relay_identity_ok(pid)
+        clear_stale_relay_pid()
+        assert read_relay_pid() is .None
+        assert !stop_relay(0u64)
     }
 }
 
@@ -93,21 +281,170 @@ test "relay html escapes note text with XSS payloads" {
     assert html.contains("http-equiv=\"refresh\"")
 }
 
+test "relay html hides tombstones from counts and rows" {
+    let notes = Vec.new<Note>()
+    notes.push(Note { id: 1, text: "visible note".clone(), done: false, task: false })
+    notes.push(Note { id: 2, text: "open task".clone(), done: false, task: true })
+    notes.push(Note { id: 3, text: "done task".clone(), done: true, task: true })
+    notes.push(Note { id: 99, text: "hidden ghost".clone(), done: false, task: false, deleted: true })
+    let data = WorkspaceData {
+        notes,
+        active_file: "main.blood".clone(),
+        theme_light: false,
+        pair_code: "SANG-ABCD-1234-EF01".clone(),
+        open_files: Vec.new(),
+        history: Vec.new(),
+        version: WORKSPACE_VERSION,
+    }
+    let files = Vec.new<str>()
+    let html = relay_html(data, "main.blood", "text", files, "SANG-4242")
+    assert html.contains("visible note")
+    assert html.contains("open task")
+    assert html.contains("done task")
+    assert !html.contains("hidden ghost")
+    assert !html.contains("#99")
+    assert !html.contains("<strong>4</strong>")
+}
 
+test "html escaping preserves UTF-8 and escapes all ASCII metacharacters" {
+    let out = std.text.with_capacity(64)
+    push_html_escaped(mut out, "a<b&c>\"'é中")
+    assert out == "a&lt;b&amp;c&gt;&quot;&#39;é中"
+    let empty = std.text.with_capacity(4)
+    push_html_escaped(mut empty, "")
+    assert empty == ""
+}
 
-test "shell runner handles command failure" {
-    provide { std.sys.Host } {
-        let bad = run_shell("exit 3", ".")
-        assert !bad.ok
-        assert bad.exit_code == 3
-        let nonexistent = run_shell("command_that_does_not_exist_xyz", ".")
-        assert !nonexistent.ok
+test "preview_lines handles zero limits and exact boundaries" {
+    let (none_bytes, clipped_bytes) = preview_lines("hello", 10u64, 0u64)
+    assert none_bytes == ""
+    assert clipped_bytes
+    let (none_lines, clipped_lines) = preview_lines("hello", 0u64, 10u64)
+    assert none_lines == ""
+    assert clipped_lines
+    let (exact, clipped_exact) = preview_lines("hello", 10u64, 5u64)
+    assert exact == "hello"
+    assert !clipped_exact
+    let (two, clipped_two) = preview_lines("éa", 10u64, 2u64)
+    assert two == "é"
+    assert clipped_two
+    let (one, clipped_one) = preview_lines("é", 10u64, 1u64)
+    assert one == ""
+    assert clipped_one
+    let (empty, clipped_empty) = preview_lines("", 10u64, 10u64)
+    assert empty == ""
+    assert !clipped_empty
+    let (cut_line, clipped_cut) = preview_lines("a\nb\nc", 1u64, 100u64)
+    assert cut_line == "a"
+    assert clipped_cut
+}
+
+test "load_file rejects invalid UTF-8 without crashing" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let dir = std.test.TempDir.with_prefix("sanguine-ops-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "binary.bin")
+        let bytes = Vec.new<u8>()
+        bytes.push(0xffu8)
+        bytes.push(0xfeu8)
+        std.sys.Fs.write(path, bytes)?
+        let loaded = load_file(path)
+        assert !loaded.ok
+        assert loaded.message.contains("not valid UTF-8")
     }
 }
 
-test "shell runner captures stdout and stderr combined" {
+test "shell_quote handles multiple quotes, newlines, and shell metacharacters" {
+    assert shell_quote("it's a 'test'") == "'it'\\''s a '\\''test'\\'''"
+    let q = shell_quote("a\nb$`\"")
+    assert q == "'a\nb$`\"'"
+    assert shell_quote("'") == "''\\'''"
+}
+
+test "shell runner honors working directory and reports large output" {
     provide { std.sys.Host } {
-        let out = run_shell("printf 'out' ; printf 'err' >&2", ".")
-        assert out.output == "out\nerr"
+        let dir = std.test.TempDir.with_prefix("sanguine-ops-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let pwd = run_shell("pwd", dir.path())
+        assert pwd.ok
+        assert pwd.output.trim() == dir.path()
+        let fail = run_shell("printf error >&2; exit 2", dir.path())
+        assert !fail.ok
+        assert fail.exit_code == 2
+        assert fail.output == "error"
     }
+}
+
+test "shell runner reports missing working directory safely" {
+    provide { std.sys.Host } {
+        let missing = run_shell("printf hi", "/definitely/not/a/real/sanguine-dir")
+        assert !missing.ok
+        assert missing.exit_code != 0
+    }
+}
+
+test "list_dir on a missing directory returns an empty list" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let dir = std.test.TempDir.with_prefix("sanguine-ops-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let missing = list_dir(std.path.join(dir.path(), "does-not-exist"))
+        assert missing.len() == 0u64
+    }
+}
+
+test "proc stat parser handles trailing fields, whitespace, and invalid numbers" {
+    let no_trailing = "1 (x) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 777"
+    assert parse_proc_stat_start_time(no_trailing) == 777u64
+    let trailing_spaces = "1 (x) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 888   3 4"
+    assert parse_proc_stat_start_time(trailing_spaces) == 888u64
+    let tabs = "1 (x)\tR\t1\t2\t3\t4\t5\t6\t7\t8\t9\t10\t11\t12\t13\t14\t15\t16\t17\t18\t999\t20"
+    assert parse_proc_stat_start_time(tabs) == 999u64
+    assert parse_proc_stat_start_time("1 (x)") == 0u64
+    assert parse_proc_stat_start_time("1 (x) R") == 0u64
+    let negative = "1 (x) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 -5"
+    assert parse_proc_stat_start_time(negative) == 0u64
+    let overflow = "1 (x) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 99999999999999999999999"
+    assert parse_proc_stat_start_time(overflow) == 0u64
+}
+
+test "process_alive recognizes the current process and rejects zero" {
+    provide { std.sys.SystemProcess } {
+        let pid = std.sys.Process.pid().to_u64()
+        assert process_alive(pid)
+        assert !process_alive(0u64)
+        assert !process_alive(999999999u64)
+    }
+}
+
+test "relay html renders active preview, clipped notice, and file overflow" {
+    let notes = Vec.new<Note>()
+    let data = WorkspaceData {
+        notes,
+        active_file: "preview.txt".clone(),
+        theme_light: true,
+        pair_code: "SANG-ABCD-1234-EF01".clone(),
+        open_files: Vec.new(),
+        history: Vec.new(),
+        version: WORKSPACE_VERSION,
+        revision: 0u32,
+    }
+    let preview = std.text.with_capacity(20000)
+    let i = 0u64
+    while i < 170u64 {
+        std.text.push(mut preview, "line content\n")
+        i += 1u64
+    }
+    let files = Vec.new<str>()
+    for f in 0..55u64 { files.push("file-${f}.txt") }
+    let html = relay_html(data, "preview.txt", preview, files, "SANG-ABCD-1234-EF01")
+    assert html.contains("Preview clipped")
+    assert html.contains("line content")
+    assert html.contains("file-0.txt")
+    assert html.contains("+7 more files")
+    assert html.contains("theme light")
+    assert html.contains("No notes yet")
+    assert html.contains("No tasks yet")
+
+    let empty_html = relay_html(data, "", "", Vec.new(), "SANG-ABCD-1234-EF01")
+    assert empty_html.contains("Open a file in Sanguine to preview it here.")
 }

@@ -141,3 +141,210 @@ test "concat handles empty strings" {
     assert concat("", "b") == "b"
     assert concat("hello", " world") == "hello world"
 }
+
+test "planner routes delete aliases and natural phrasing" {
+    let slash = plan("/delete 4")
+    assert slash.kind == .Delete
+    assert slash.arg == "4"
+    let short = plan("/rm #5")
+    assert short.kind == .Delete
+    assert parse_task_id(short.arg) == .Some(5u64)
+    let phrase = plan("delete note 7")
+    assert phrase.kind == .Delete
+    assert phrase.arg == "7"
+    let phrase2 = plan("remove task #8")
+    assert phrase2.kind == .Delete
+    assert parse_task_id(phrase2.arg) == .Some(8u64)
+    let bare = plan("/delete")
+    assert bare.kind == .Delete
+    assert plan("/del").kind == .Delete
+    assert plan("/rm").kind == .Delete
+}
+
+test "parse_task_id handles prefixes, whitespace, and overflow safely" {
+    assert parse_task_id("42") == .Some(42u64)
+    assert parse_task_id("  #42  ") == .Some(42u64)
+    assert parse_task_id("#") == .None
+    assert parse_task_id("") == .None
+    assert parse_task_id("12a") == .None
+    assert parse_task_id("-1") == .None
+    assert parse_task_id("999999999999999999999999999999") == .None
+}
+
+test "delete_note tombstones and hides items without reusing ids" {
+    let notes = Vec.new<Note>()
+    notes.push(Note { id: 1, text: "keep".clone(), done: false, task: false, deleted: false })
+    notes.push(Note { id: 2, text: "drop".clone(), done: false, task: true, deleted: false })
+    assert delete_note(mut notes, 2u64)
+    assert !delete_note(mut notes, 2u64)
+    assert !delete_note(mut notes, 99u64)
+    assert notes.len() == 2u64
+    assert notes[1].deleted
+    assert notes[1].text == ""
+    assert !notes[1].done
+    assert visible_note_count(notes.clone()) == 1u64
+    let visible = visible_notes(notes.clone())
+    assert visible.len() == 1u64
+    assert visible[0].id == 1u64
+    assert next_note_id(notes.clone()) == 3u64
+    assert task_count(notes.clone()) == 0u64
+    assert done_count(notes.clone()) == 0u64
+    // Deleted items cannot be toggled back to life.
+    assert !toggle_note(mut notes, 2u64)
+}
+
+test "toggle_note flips visible completion and counts respect tombstones" {
+    let notes = Vec.new<Note>()
+    notes.push(Note { id: 1, text: "open task".clone(), done: false, task: true, deleted: false })
+    notes.push(Note { id: 2, text: "done".clone(), done: true, task: false, deleted: false })
+    notes.push(Note { id: 3, text: "ghost".clone(), done: true, task: true, deleted: true })
+    assert task_count(notes.clone()) == 1u64
+    assert done_count(notes.clone()) == 1u64
+    assert toggle_note(mut notes, 1u64)
+    assert notes[0].done
+    assert done_count(notes.clone()) == 2u64
+    assert toggle_note(mut notes, 1u64)
+    assert !notes[0].done
+    assert !toggle_note(mut notes, 42u64)
+}
+
+test "help lines document deletion and persistence" {
+    let lines = help_lines()
+    let joined = std.text.with_capacity(2048)
+    for i in 0..lines.len() {
+        std.text.push(mut joined, lines[i])
+        std.text.push(mut joined, "\n")
+    }
+    assert joined.contains("/delete <id>")
+    assert joined.contains("Ctrl+P")
+    assert joined.contains("offline")
+}
+
+test "command catalog persists inside the overridden workspace directory" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let t = std.test.TempDir.with_prefix("sanguine-logic-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        assert commands_path() == "${t.path()}/commands.json"
+        assert save_command_catalog()
+        assert std.sys.Fs.exists(commands_path()) ?? false
+        let catalog = command_catalog()
+        assert catalog.len() > 20u64
+        let has_delete = false
+        for i in 0..catalog.len() {
+            if catalog[i].label.contains("Delete note") { has_delete = true }
+        }
+        assert has_delete
+    }
+}
+
+test "command catalog falls back to defaults for corrupt files" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let t = std.test.TempDir.with_prefix("sanguine-logic-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        std.sys.Fs.make_dir_all(t.path())?
+        std.sys.Fs.write_atomic(commands_path(), "{broken json")?
+        let catalog = command_catalog()
+        assert catalog.len() > 20u64
+    }
+}
+
+test "planner trims whitespace and defaults blank input to help" {
+    assert plan("").kind == .Help
+    assert plan("   \t ").kind == .Help
+    assert plan("  /help  ").kind == .Help
+    assert plan("  ?  ").kind == .Help
+    let run = plan("  !echo hi  ")
+    assert run.kind == .Run
+    assert run.arg == "echo hi"
+    let note = plan("  /note buy milk  ")
+    assert note.kind == .Note
+    assert note.arg == "buy milk"
+    let open = plan("/open src/main.blood")
+    assert open.kind == .Open
+    assert open.arg == "src/main.blood"
+}
+
+test "planner routes alternate command prefixes" {
+    assert plan("/remember call mom").kind == .Note
+    assert plan("remember call mom").kind == .Note
+    assert plan("/task ship it").kind == .Task
+    assert plan("/edit README.md").kind == .Open
+    assert plan("/sh pwd").kind == .Run
+    assert plan("/term ls").kind == .Run
+    assert plan("/git status").kind == .Run
+    assert plan("git diff").kind == .Run
+    assert plan("/del 3").kind == .Delete
+    assert plan("/rm 3").kind == .Delete
+    assert plan("delete task 4").kind == .Delete
+    assert plan("remove note #5").kind == .Delete
+    assert plan("/close!").kind == .Close
+    assert plan("discard changes").kind == .Close
+    assert plan("/pair SANG-9001").kind == .Pair
+    assert plan("pair code").kind == .Pair
+    assert plan("usage").kind == .Help
+}
+
+test "parse_mode_name accepts aliases and rejects unknown values" {
+    assert mode_from_name("editor") == .Some(.Editor)
+    assert mode_from_name("code") == .Some(.Editor)
+    assert mode_from_name("term") == .Some(.Terminal)
+    assert mode_from_name("shell") == .Some(.Terminal)
+    assert mode_from_name("tasks") == .Some(.Notes)
+    assert mode_from_name("remote") == .Some(.Relay)
+    assert mode_from_name("share") == .Some(.Relay)
+    assert mode_from_name("bogus") == .None
+    assert mode_from_name("") == .None
+}
+
+test "next_note_id skips tombstoned gaps and starts at one" {
+    assert next_note_id(Vec.new()) == 1u64
+    let notes = Vec.new<Note>()
+    notes.push(Note { id: 7u64, text: "".clone(), done: false, task: false, deleted: true })
+    notes.push(Note { id: 3u64, text: "live".clone(), done: false, task: false, deleted: false })
+    assert next_note_id(notes) == 8u64
+    notes.push(Note { id: 20u64, text: "".clone(), done: false, task: false, deleted: true })
+    assert next_note_id(notes) == 21u64
+}
+
+test "local assistant points delete and recovery-heavy workflows to local tools" {
+    let notes_answer = answer("how do I delete a note")
+    assert notes_answer.contains("/delete <id>")
+    let relay_answer = answer("how do I share my workspace")
+    assert relay_answer.contains("/share")
+    assert relay_answer.contains("pair-code")
+    let files_answer = answer("show files")
+    assert files_answer.contains("/open")
+    let help_answer = answer("show commands")
+    assert help_answer.contains("/help")
+    let fallback = answer("tell me about quantum entanglement")
+    assert fallback.contains("local") || fallback.contains("offline") || fallback.contains("Sanguine")
+}
+
+test "default command catalog contains representative commands" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let t = std.test.TempDir.with_prefix("sanguine-logic-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let catalog = command_catalog()
+        let has_note = false
+        let has_task = false
+        let has_done = false
+        let has_delete = false
+        let has_share = false
+        for i in 0..catalog.len() {
+            let label = catalog[i].label
+            if label.contains("Add note") { has_note = true }
+            if label.contains("Add task") { has_task = true }
+            if label.contains("Toggle note") { has_done = true }
+            if label.contains("Delete note") { has_delete = true }
+            if label.contains("relay") { has_share = true }
+        }
+        assert has_note
+        assert has_task
+        assert has_done
+        assert has_delete
+        assert has_share
+    }
+}

@@ -1,5 +1,42 @@
 namespace sanguine
 
+const TEST_PAIR: str = "SANG-ABCD-1234-EF01"
+
+fn mk_note(id: u64, text: str, done: bool, task: bool) -> Note {
+    Note { id, text: text.clone(), done, task, deleted: false }
+}
+
+fn mk_tombstone(id: u64) -> Note {
+    Note { id, text: "", done: false, task: false, deleted: true }
+}
+
+fn mk_workspace(notes: Vec<Note>) -> WorkspaceData {
+    WorkspaceData {
+        notes: notes.clone(),
+        active_file: "main.blood".clone(),
+        theme_light: false,
+        pair_code: TEST_PAIR.clone(),
+        open_files: Vec.new(),
+        history: Vec.new(),
+        version: WORKSPACE_VERSION,
+        revision: 0u32,
+    }
+}
+
+fn has_visible_note(notes: Vec<Note>, id: u64, text: str) -> bool {
+    for i in 0..notes.len() {
+        if notes[i].id == id && !notes[i].deleted && notes[i].text == text { return true }
+    }
+    false
+}
+
+fn has_tombstone(notes: Vec<Note>, id: u64) -> bool {
+    for i in 0..notes.len() {
+        if notes[i].id == id && notes[i].deleted { return true }
+    }
+    false
+}
+
 test "total_note_bytes sums note text lengths" {
     let notes = Vec.new<Note>()
     notes.push(Note { id: 1, text: "hello", done: false })
@@ -22,86 +59,6 @@ test "total_note_bytes zero for empty workspace" {
     assert total_note_bytes(data) == 0u64
 }
 
-test "new_pair_code returns a strong token" {
-    provide { std.sys.Host } {
-        let code = new_pair_code()
-        assert is_strong_pair_code(code)
-        assert code.starts_with("SANG-")
-    }
-}
-
-test "save_workspace writes primary and backup and reports both" {
-    provide { std.sys.Host } {
-        let data = ensure_workspace()
-        let outcome = save_workspace(data)
-        assert outcome == SaveOutcome.Both
-        assert std.sys.Fs.exists(WORKSPACE_FILE) ?? false
-        assert std.sys.Fs.exists(WORKSPACE_BACKUP) ?? false
-        let loaded = load_workspace()
-        assert loaded.notes.len() == data.notes.len()
-        assert loaded.pair_code == data.pair_code
-    }
-}
-
-test "save_workspace fails when encoded body exceeds byte limit" {
-    provide { std.sys.Host } {
-        let notes = Vec.new<Note>()
-        // Build a note whose text alone exceeds MAX_WORKSPACE_BYTES.
-        let big = std.text.with_capacity(MAX_WORKSPACE_BYTES + 1u64)
-        let chunk = "x"
-        let i = 0u64
-        while i < MAX_WORKSPACE_BYTES + 1u64 {
-            std.text.push(mut big, chunk)
-            i += 1u64
-        }
-        notes.push(Note { id: 1, text: big, done: false })
-        let data = WorkspaceData {
-            notes,
-            active_file: "",
-            theme_light: false,
-            pair_code: "",
-            open_files: Vec.new(),
-            history: Vec.new(),
-            version: WORKSPACE_VERSION,
-            revision: 0u32,
-        }
-        let outcome = save_workspace(data)
-        assert outcome == SaveOutcome.Failed
-    }
-}
-
-test "save_workspace succeeds when within byte limit" {
-    provide { std.sys.Host } {
-        let notes = Vec.new<Note>()
-        notes.push(Note { id: 1, text: "short note", done: false })
-        let data = WorkspaceData {
-            notes,
-            active_file: "",
-            theme_light: false,
-            pair_code: "",
-            open_files: Vec.new(),
-            history: Vec.new(),
-            version: WORKSPACE_VERSION,
-            revision: 0u32,
-        }
-        let outcome = save_workspace(data)
-        assert outcome == SaveOutcome.Both
-        assert std.sys.Fs.exists(WORKSPACE_FILE) ?? false
-        assert std.sys.Fs.exists(WORKSPACE_BACKUP) ?? false
-    }
-}
-
-test "revision round trips through save and load" {
-    provide { std.sys.Host } {
-        let data = empty_workspace()
-        data.revision = 42u32
-        let outcome = save_workspace(data)
-        assert outcome == SaveOutcome.Both
-        let loaded = load_workspace()
-        assert loaded.revision == 42u32
-    }
-}
-
 test "total_note_bytes counts only note texts (ignores task flags)" {
     let notes = Vec.new<Note>()
     notes.push(Note { id: 1, text: "a", done: false })
@@ -120,8 +77,17 @@ test "total_note_bytes counts only note texts (ignores task flags)" {
     assert total_note_bytes(data) == 4u64
 }
 
+test "new_pair_code returns a strong token" {
+    provide { std.sys.Random.Live } {
+        let code = new_pair_code()
+        assert is_strong_pair_code(code)
+        assert code.starts_with("SANG-")
+        assert code.len() == 19u64
+    }
+}
+
 test "new_pair_code is never deterministic across calls" {
-    provide { std.sys.Host } {
+    provide { std.sys.Random.Live } {
         let a = new_pair_code()
         let b = new_pair_code()
         assert a != b
@@ -129,26 +95,149 @@ test "new_pair_code is never deterministic across calls" {
 }
 
 test "new_pair_code differs from any hardcoded placeholder" {
-    provide { std.sys.Host } {
+    provide { std.sys.Random.Live } {
         let code = new_pair_code()
         assert code != "SANG-ABCD-1234-EF01"
         assert code != "SANG-0000-0000-0000"
     }
 }
 
+test "pair code validation rejects weak and malformed tokens" {
+    assert is_strong_pair_code("SANG-ABCD-1234-EF01")
+    assert is_strong_pair_code("sang-abcd-1234-ef01")
+    assert is_strong_pair_code("SANG ABCD 1234 EF01")
+    assert !is_strong_pair_code("")
+    assert !is_strong_pair_code("SANG-9001")
+    assert !is_strong_pair_code("SANG-ABCD-1234-EFG1")
+    assert !is_strong_pair_code("sanguine-workspace")
+}
+
+test "pair code normalization canonicalizes separators and case" {
+    assert normalize_pair_code("sang abcd 1234 ef01") == "SANG-ABCD-1234-EF01"
+    assert normalize_pair_code("SANGABCD1234EF01") == "SANG-ABCD-1234-EF01"
+    assert normalize_pair_code("  SANG-ABCD-1234-EF01  ") == "SANG-ABCD-1234-EF01"
+    assert normalize_pair_code("9001") == "SANG-9001"
+}
+
+test "workspace_dir defaults to .sanguine but honors the override" {
+    provide { std.sys.Env.Test } {
+        assert workspace_dir() == ".sanguine"
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", "/tmp/sanguine-custom-dir")
+        assert workspace_dir() == "/tmp/sanguine-custom-dir"
+        assert workspace_file_path() == "/tmp/sanguine-custom-dir/workspace.json"
+        assert workspace_backup_path() == "/tmp/sanguine-custom-dir/workspace.json.bak"
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", "")
+        assert workspace_dir() == ".sanguine"
+    }
+}
+
+test "normalize_workspace migrates open files and bounds collections" {
+    let data = empty_workspace()
+    data.active_file = "main.blood".clone()
+    data.version = 2u32
+    for i in 0..40u64 { data.open_files.push("file-${i}.txt") }
+    for i in 0..(MAX_HISTORY + 20u64) { data.history.push("cmd ${i}") }
+    let out = normalize_workspace(data)
+    assert out.version == WORKSPACE_VERSION
+    assert out.open_files.len() == 32u64
+    assert out.history.len() == MAX_HISTORY
+    assert out.history[0] == "cmd 20"
+    assert out.open_files.len() > 0u64
+    let second = empty_workspace()
+    second.open_files.push("first.blood".clone())
+    second.open_files.push("second.blood".clone())
+    let normalized = normalize_workspace(second)
+    assert normalized.active_file == "first.blood"
+}
+
+test "save_workspace writes primary and backup in an isolated workspace" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let t = std.test.TempDir.with_prefix("sanguine-store-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let data = ensure_workspace()
+        assert is_strong_pair_code(data.pair_code)
+        let outcome = save_workspace(data)
+        assert outcome == SaveOutcome.Both
+        assert std.sys.Fs.exists(workspace_file_path()) ?? false
+        assert std.sys.Fs.exists(workspace_backup_path()) ?? false
+        let loaded = load_workspace()
+        assert loaded.notes.len() == data.notes.len()
+        assert loaded.pair_code == data.pair_code
+    }
+}
+
+test "save_workspace fails when encoded body exceeds byte limit" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let t = std.test.TempDir.with_prefix("sanguine-store-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let notes = Vec.new<Note>()
+        // Build a note whose text alone exceeds MAX_WORKSPACE_BYTES.
+        let big = std.text.with_capacity(MAX_WORKSPACE_BYTES + 1u64)
+        let chunk = "x"
+        let i = 0u64
+        while i < MAX_WORKSPACE_BYTES + 1u64 {
+            std.text.push(mut big, chunk)
+            i += 1u64
+        }
+        notes.push(Note { id: 1, text: big, done: false })
+        let data = mk_workspace(notes)
+        let outcome = save_workspace(data)
+        assert outcome == SaveOutcome.Failed
+        assert !(std.sys.Fs.exists(workspace_file_path()) ?? false)
+    }
+}
+
+test "save_workspace succeeds when within byte limit" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let t = std.test.TempDir.with_prefix("sanguine-store-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let notes = Vec.new<Note>()
+        notes.push(Note { id: 1, text: "short note", done: false })
+        let data = mk_workspace(notes)
+        let outcome = save_workspace(data)
+        assert outcome == SaveOutcome.Both
+        assert std.sys.Fs.exists(workspace_file_path()) ?? false
+        assert std.sys.Fs.exists(workspace_backup_path()) ?? false
+    }
+}
+
+test "revision round trips through save and load" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let t = std.test.TempDir.with_prefix("sanguine-store-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let data = empty_workspace()
+        data.revision = 42u32
+        let outcome = save_workspace(data)
+        assert outcome == SaveOutcome.Both
+        let loaded = load_workspace()
+        assert loaded.revision == 42u32
+        assert current_revision() == 42u32
+    }
+}
+
 test "save_workspace reports both even when only notes differ" {
-    provide { std.sys.Host } {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let t = std.test.TempDir.with_prefix("sanguine-store-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
         let data = empty_workspace()
         data.notes.push(Note { id: 1u64, text: "only-notes change", done: false })
         let outcome = save_workspace(data)
         assert outcome == SaveOutcome.Both
-        assert std.sys.Fs.exists(WORKSPACE_FILE) ?? false
-        assert std.sys.Fs.exists(WORKSPACE_BACKUP) ?? false
+        assert std.sys.Fs.exists(workspace_file_path()) ?? false
+        assert std.sys.Fs.exists(workspace_backup_path()) ?? false
     }
 }
 
 test "load_workspace returns saved data after save" {
-    provide { std.sys.Host } {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let t = std.test.TempDir.with_prefix("sanguine-store-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
         let data = empty_workspace()
         let outcome = save_workspace(data)
         assert outcome == SaveOutcome.Both
@@ -156,4 +245,558 @@ test "load_workspace returns saved data after save" {
         assert loaded.notes.len() == data.notes.len()
         assert loaded.revision == data.revision
     }
+}
+
+test "fresh workspace reports Missing and stays read-only until ensured" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let t = std.test.TempDir.with_prefix("sanguine-store-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let report = load_workspace_report()
+        assert report.health is .Missing
+        assert report.data.notes.len() == 0
+        assert workspace_health() is .Missing
+        assert !(std.sys.Fs.exists(workspace_file_path()) ?? false)
+    }
+}
+
+test "ensure_workspace initializes once and keeps identity stable" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let t = std.test.TempDir.with_prefix("sanguine-store-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let first = ensure_workspace()
+        assert is_strong_pair_code(first.pair_code)
+        assert first.revision == 1u32
+        assert workspace_health() is .Healthy
+        let second = ensure_workspace()
+        assert second.pair_code == first.pair_code
+        assert second.revision == 1u32
+        assert current_revision() == 1u32
+        let expected_path = std.path.join(t.path(), "workspace.json")
+        assert std.sys.Fs.exists(expected_path) ?? false
+    }
+}
+
+test "CAS advances revision on success and rejects stale writers" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let t = std.test.TempDir.with_prefix("sanguine-store-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let data = mk_workspace(Vec.new())
+        assert save_workspace(data) == SaveOutcome.Both
+        assert current_revision() == 0u32
+        let first = save_workspace_cas(data, 0u32)
+        assert first == SaveOutcome.Both
+        assert current_revision() == 1u32
+        assert load_workspace().revision == 1u32
+        let stale = save_workspace_cas(data, 0u32)
+        assert stale == SaveOutcome.Conflict
+        assert current_revision() == 1u32
+        let second = save_workspace_cas(data, 1u32)
+        assert second == SaveOutcome.Both
+        assert current_revision() == 2u32
+        assert load_workspace().revision == 2u32
+    }
+}
+
+test "CAS serializes note writes and never loses a committed revision" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let t = std.test.TempDir.with_prefix("sanguine-store-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let base = mk_workspace(Vec.new())
+        assert save_workspace(base) == SaveOutcome.Both
+        let a = load_workspace()
+        let b = load_workspace()
+        a.notes.push(mk_note(1u64, "from a".clone(), false, false))
+        b.notes.push(mk_note(1u64, "from b".clone(), false, false))
+        assert save_workspace_cas(a, 0u32) == SaveOutcome.Both
+        // `b` was loaded at the same revision; its write must not clobber `a`.
+        assert save_workspace_cas(b, 0u32) == SaveOutcome.Conflict
+        let on_disk = load_workspace()
+        assert on_disk.notes.len() == 1u64
+        assert on_disk.notes[0].text == "from a"
+        assert on_disk.revision == 1u32
+    }
+}
+
+test "workspace lock excludes a competing holder" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let t = std.test.TempDir.with_prefix("sanguine-store-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let lock_path = std.path.join(t.path(), "lock-probe.lock")
+        let held = std.sys.Fs.lock_path(lock_path, .Exclusive)?
+        let competing: Option<std.sys.Fs.Lock> = try { std.sys.Fs.try_lock_path(lock_path, .Exclusive)? } catch { _ => Option.None }
+        let blocked = match competing {
+            .Some(lock) => {
+                std.sys.Fs.Lock.release(move lock)
+                false
+            },
+            .None => true,
+        }
+        std.sys.Fs.Lock.release(move held)
+        assert blocked
+        let acquired: Option<std.sys.Fs.Lock> = try { std.sys.Fs.try_lock_path(lock_path, .Exclusive)? } catch { _ => Option.None }
+        let unlocked = match acquired {
+            .Some(lock) => {
+                std.sys.Fs.Lock.release(move lock)
+                true
+            },
+            .None => false,
+        }
+        assert unlocked
+    }
+}
+
+test "legacy workspace JSON without deleted field decodes cleanly" {
+    let legacy = "{\"notes\":[{\"id\":1,\"text\":\"old\",\"done\":false,\"task\":false}],\"active_file\":\"a.blood\",\"theme_light\":false,\"pair_code\":\"SANG-ABCD-1234-EF01\",\"open_files\":[],\"history\":[],\"version\":3,\"revision\":4}"
+    let decoded = std.json.decode<WorkspaceData>(legacy)?
+    assert decoded.notes.len() == 1u64
+    assert decoded.notes[0].text == "old"
+    assert !decoded.notes[0].deleted
+    assert decoded.revision == 4u32
+}
+
+test "deleted flag round trips through JSON" {
+    let notes = Vec.new<Note>()
+    notes.push(mk_tombstone(3u64))
+    notes.push(mk_note(4u64, "visible".clone(), false, false))
+    let data = mk_workspace(notes)
+    let encoded = std.json.encode_pretty(data)
+    let decoded = std.json.decode<WorkspaceData>(encoded)?
+    assert decoded.notes.len() == 2u64
+    assert decoded.notes[0].deleted
+    assert decoded.notes[0].text == ""
+    assert !decoded.notes[1].deleted
+}
+
+test "corrupt workspace is reported and never silently overwritten" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let t = std.test.TempDir.with_prefix("sanguine-store-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        std.sys.Fs.make_dir_all(t.path())?
+        std.sys.Fs.write_atomic(workspace_file_path(), "corrupt { not json")?
+        let report = load_workspace_report()
+        assert report.health is .Corrupt
+        assert report.data.notes.len() == 0
+        let loaded = ensure_workspace()
+        assert loaded.notes.len() == 0
+        assert !is_strong_pair_code(loaded.pair_code)
+        // The corrupt bytes must remain untouched and no backup may be fabricated.
+        assert std.sys.Fs.read_text(workspace_file_path())? == "corrupt { not json"
+        assert !(std.sys.Fs.exists(workspace_backup_path()) ?? false)
+        assert workspace_health() is .Corrupt
+        // CAS must refuse to overwrite a corrupt workspace rather than guessing.
+        assert save_workspace_cas(empty_workspace(), 0u32) == SaveOutcome.Failed
+        assert std.sys.Fs.read_text(workspace_file_path())? == "corrupt { not json"
+    }
+}
+
+test "explicit recover archives corrupt files and writes a fresh workspace" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let t = std.test.TempDir.with_prefix("sanguine-store-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        std.sys.Fs.make_dir_all(t.path())?
+        std.sys.Fs.write_atomic(workspace_file_path(), "bad primary bytes")?
+        std.sys.Fs.write_atomic(workspace_backup_path(), "bad backup bytes")?
+        assert workspace_health() is .Corrupt
+        assert recover_workspace()
+        assert workspace_health() is .Healthy
+        let fresh = load_workspace()
+        assert is_strong_pair_code(fresh.pair_code)
+        assert fresh.revision == 1u32
+        assert fresh.version == WORKSPACE_VERSION
+        let primary_archive = "${workspace_file_path()}.corrupt"
+        let backup_archive = "${workspace_backup_path()}.corrupt"
+        assert std.sys.Fs.exists(primary_archive) ?? false
+        assert std.sys.Fs.exists(backup_archive) ?? false
+        assert std.sys.Fs.read_text(primary_archive)? == "bad primary bytes"
+        assert std.sys.Fs.read_text(backup_archive)? == "bad backup bytes"
+    }
+}
+
+test "corrupt primary recovers from backup and preserves evidence" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let t = std.test.TempDir.with_prefix("sanguine-store-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let notes = Vec.new<Note>()
+        notes.push(mk_note(7u64, "recover me".clone(), true, true))
+        let data = mk_workspace(notes)
+        data.revision = 5u32
+        assert save_workspace(data) == SaveOutcome.Both
+        std.sys.Fs.write_atomic(workspace_file_path(), "torn { json")?
+        let report = load_workspace_report()
+        assert report.health is .RecoveredFromBackup
+        assert report.data.revision == 5u32
+        assert report.data.notes.len() == 1u64
+        assert report.data.notes[0].text == "recover me"
+        let repaired = ensure_workspace()
+        assert repaired.revision == 6u32
+        assert workspace_health() is .Healthy
+        assert load_workspace().revision == 6u32
+        assert load_workspace().notes[0].text == "recover me"
+        let archive = "${workspace_file_path()}.corrupt"
+        assert std.sys.Fs.exists(archive) ?? false
+        assert std.sys.Fs.read_text(archive)? == "torn { json"
+    }
+}
+
+test "oversized note text is rejected on load as corrupt" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let t = std.test.TempDir.with_prefix("sanguine-store-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let notes = Vec.new<Note>()
+        let big = std.text.with_capacity(MAX_WORKSPACE_BYTES + 8u64)
+        let i = 0u64
+        while i < MAX_WORKSPACE_BYTES {
+            std.text.push_byte(mut big, 'x')
+            i += 1u64
+        }
+        notes.push(mk_note(1u64, big, false, false))
+        let data = mk_workspace(notes)
+        std.sys.Fs.make_dir_all(t.path())?
+        std.sys.Fs.write_atomic(workspace_file_path(), std.json.encode_pretty(data))?
+        let report = load_workspace_report()
+        assert report.health is .Corrupt
+        assert report.data.notes.len() == 0
+    }
+}
+
+test "merge preserves concurrent creations with the same numeric id" {
+    let base = Vec.new<Note>()
+    let local = Vec.new<Note>()
+    local.push(mk_note(1u64, "local newcomer".clone(), false, false))
+    let disk = Vec.new<Note>()
+    disk.push(mk_note(1u64, "disk newcomer".clone(), false, false))
+    let merged = merge_notes(base, local, disk)
+    assert merged.len() == 2u64
+    assert merged[0].id == 1u64
+    assert merged[0].text == "disk newcomer"
+    assert merged[1].id == 2u64
+    assert merged[1].text == "local newcomer"
+    assert merged[0].id != merged[1].id
+}
+
+test "merge keeps concurrent creations with distinct ids" {
+    let base = Vec.new<Note>()
+    let local = Vec.new<Note>()
+    local.push(mk_note(2u64, "local".clone(), false, true))
+    let disk = Vec.new<Note>()
+    disk.push(mk_note(1u64, "disk".clone(), false, false))
+    let merged = merge_notes(base, local, disk)
+    assert merged.len() == 2u64
+    assert has_visible_note(merged.clone(), 1u64, "disk")
+    assert has_visible_note(merged.clone(), 2u64, "local")
+}
+
+test "merge never resurrects a deleted note" {
+    let base = Vec.new<Note>()
+    base.push(mk_note(1u64, "original".clone(), false, true))
+    let local = Vec.new<Note>()
+    local.push(mk_note(1u64, "edited locally".clone(), true, true))
+    let disk = Vec.new<Note>()
+    disk.push(mk_tombstone(1u64))
+    let merged = merge_notes(base, local, disk)
+    assert merged.len() == 1u64
+    assert merged[0].id == 1u64
+    assert merged[0].deleted
+    assert merged[0].text == ""
+
+    let base2 = Vec.new<Note>()
+    base2.push(mk_note(1u64, "original".clone(), false, false))
+    let local2 = Vec.new<Note>()
+    local2.push(mk_tombstone(1u64))
+    let disk2 = Vec.new<Note>()
+    disk2.push(mk_note(1u64, "edited remotely".clone(), true, false))
+    let merged2 = merge_notes(base2, local2, disk2)
+    assert merged2.len() == 1u64
+    assert merged2[0].deleted
+}
+
+test "merge propagates non-conflicting field changes" {
+    let base = Vec.new<Note>()
+    base.push(mk_note(1u64, "base".clone(), false, false))
+    let local = Vec.new<Note>()
+    local.push(mk_note(1u64, "base".clone(), true, false))
+    let disk = Vec.new<Note>()
+    disk.push(mk_note(1u64, "disk text".clone(), false, false))
+    let merged = merge_notes(base, local, disk)
+    assert merged.len() == 1u64
+    assert merged[0].text == "disk text"
+    assert merged[0].done
+}
+
+test "merge resolves conflicting edits deterministically toward local" {
+    let base = Vec.new<Note>()
+    base.push(mk_note(1u64, "base".clone(), false, false))
+    let local = Vec.new<Note>()
+    local.push(mk_note(1u64, "local text".clone(), false, false))
+    let disk = Vec.new<Note>()
+    disk.push(mk_note(1u64, "disk text".clone(), false, false))
+    let merged = merge_notes(base, local, disk)
+    assert merged.len() == 1u64
+    assert merged[0].text == "local text"
+    assert merged[0].id == 1u64
+}
+
+test "merge handles a tombstone colliding with a different concurrent note" {
+    let base = Vec.new<Note>()
+    let local = Vec.new<Note>()
+    local.push(mk_tombstone(1u64))
+    let disk = Vec.new<Note>()
+    disk.push(mk_note(1u64, "unrelated disk note".clone(), false, false))
+    let merged = merge_notes(base, local, disk)
+    assert merged.len() == 2u64
+    assert has_tombstone(merged.clone(), 1u64)
+    assert has_visible_note(merged.clone(), 2u64, "unrelated disk note")
+}
+
+test "merge is idempotent when local already contains disk changes" {
+    let base = Vec.new<Note>()
+    base.push(mk_note(1u64, "base".clone(), false, false))
+    let local = Vec.new<Note>()
+    local.push(mk_note(1u64, "changed".clone(), true, false))
+    let disk = Vec.new<Note>()
+    disk.push(mk_note(1u64, "changed".clone(), true, false))
+    let first = merge_notes(base, local.clone(), disk.clone())
+    let second = merge_notes(base, first.clone(), disk)
+    assert first.len() == 1u64
+    assert second.len() == 1u64
+    assert second[0].text == "changed"
+    assert second[0].done
+}
+
+test "merge keeps a local tombstone for an unsaved creation" {
+    let base = Vec.new<Note>()
+    let local = Vec.new<Note>()
+    local.push(mk_tombstone(1u64))
+    let disk = Vec.new<Note>()
+    let merged = merge_notes(base, local, disk)
+    assert merged.len() == 1u64
+    assert merged[0].deleted
+    assert next_note_id(merged) == 2u64
+}
+
+test "ensure_workspace upgrades legacy pair codes without losing notes" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let t = std.test.TempDir.with_prefix("sanguine-store-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let notes = Vec.new<Note>()
+        notes.push(mk_note(4u64, "legacy note".clone(), true, true))
+        let data = mk_workspace(notes)
+        data.pair_code = "SANG-9001".clone()
+        data.revision = 7u32
+        assert save_workspace(data) == SaveOutcome.Both
+        assert workspace_health() is .Healthy
+        let ensured = ensure_workspace()
+        assert is_strong_pair_code(ensured.pair_code)
+        assert ensured.pair_code != "SANG-9001"
+        assert ensured.notes.len() == 1u64
+        assert ensured.notes[0].text == "legacy note"
+        assert ensured.notes[0].done
+        assert ensured.revision == 8u32
+        let disk = load_workspace()
+        assert disk.pair_code == ensured.pair_code
+        assert disk.revision == 8u32
+        assert disk.notes[0].text == "legacy note"
+    }
+}
+
+test "missing primary recovers from backup and ensure repairs primary once" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let t = std.test.TempDir.with_prefix("sanguine-store-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let notes = Vec.new<Note>()
+        notes.push(mk_note(1u64, "from backup".clone(), false, true))
+        let data = mk_workspace(notes)
+        data.revision = 3u32
+        assert save_workspace(data) == SaveOutcome.Both
+        std.sys.Fs.remove(workspace_file_path())?
+        let report = load_workspace_report()
+        assert report.health is .RecoveredFromBackup
+        assert report.data.revision == 3u32
+        assert report.data.notes[0].text == "from backup"
+        let repaired = ensure_workspace()
+        assert repaired.revision == 4u32
+        assert workspace_health() is .Healthy
+        assert std.sys.Fs.exists(workspace_file_path()) ?? false
+        assert load_workspace().revision == 4u32
+        assert !(std.sys.Fs.exists("${workspace_file_path()}.corrupt") ?? false)
+    }
+}
+
+test "recovered primary corruption archives corrupt bytes exactly once" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let t = std.test.TempDir.with_prefix("sanguine-store-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let notes = Vec.new<Note>()
+        notes.push(mk_note(1u64, "safe".clone(), false, false))
+        let data = mk_workspace(notes)
+        assert save_workspace(data) == SaveOutcome.Both
+        std.sys.Fs.write_atomic(workspace_file_path(), "broken primary")?
+        let repaired = ensure_workspace()
+        assert repaired.revision == 1u32
+        let archive = "${workspace_file_path()}.corrupt"
+        assert std.sys.Fs.read_text(archive)? == "broken primary"
+        assert !(std.sys.Fs.exists("${archive}.1") ?? false)
+    }
+}
+
+test "raw oversized workspace file is corrupt and left byte-for-byte intact" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let t = std.test.TempDir.with_prefix("sanguine-store-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let huge = std.text.with_capacity(MAX_WORKSPACE_BYTES + 16u64)
+        let i = 0u64
+        while i < MAX_WORKSPACE_BYTES + 8u64 {
+            std.text.push_byte(mut huge, 'x')
+            i += 1u64
+        }
+        std.sys.Fs.make_dir_all(t.path())?
+        std.sys.Fs.write_atomic(workspace_file_path(), huge)?
+        assert workspace_health() is .Corrupt
+        let ensured = ensure_workspace()
+        assert ensured.notes.len() == 0
+        assert !is_strong_pair_code(ensured.pair_code)
+        let on_disk = std.sys.Fs.read_text(workspace_file_path())?
+        assert on_disk.len() == huge.len()
+        assert !(std.sys.Fs.exists(workspace_backup_path()) ?? false)
+    }
+}
+
+test "current_revision falls back to the backup and reports zero when unreadable" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let t = std.test.TempDir.with_prefix("sanguine-store-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let data = mk_workspace(Vec.new())
+        data.revision = 9u32
+        assert save_workspace(data) == SaveOutcome.Both
+        assert current_revision() == 9u32
+        std.sys.Fs.write_atomic(workspace_file_path(), "corrupt")?
+        assert current_revision() == 9u32
+        std.sys.Fs.write_atomic(workspace_backup_path(), "corrupt too")?
+        assert current_revision() == 0u32
+    }
+}
+
+test "recover archives both files, resets revision, and preserves prior archives" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let t = std.test.TempDir.with_prefix("sanguine-store-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        std.sys.Fs.make_dir_all(t.path())?
+        std.sys.Fs.write_atomic(workspace_file_path(), "first bad")?
+        std.sys.Fs.write_atomic(workspace_backup_path(), "first bad backup")?
+        assert recover_workspace()
+        assert load_workspace().revision == 1u32
+        assert std.sys.Fs.read_text("${workspace_file_path()}.corrupt")? == "first bad"
+        // Recovering again archives the fresh files as numbered siblings without clobbering.
+        let first_archive = std.sys.Fs.read_text("${workspace_file_path()}.corrupt")?
+        assert recover_workspace()
+        assert std.sys.Fs.read_text("${workspace_file_path()}.corrupt")? == first_archive
+        assert std.sys.Fs.exists("${workspace_file_path()}.corrupt.1") ?? false
+        assert std.sys.Fs.exists("${workspace_backup_path()}.corrupt.1") ?? false
+        assert workspace_health() is .Healthy
+    }
+}
+
+test "merge deduplicates identical concurrent creations" {
+    let base = Vec.new<Note>()
+    let local = Vec.new<Note>()
+    local.push(mk_note(1u64, "same".clone(), false, true))
+    let disk = Vec.new<Note>()
+    disk.push(mk_note(1u64, "same".clone(), false, true))
+    let merged = merge_notes(base, local, disk)
+    assert merged.len() == 1u64
+    assert merged[0].id == 1u64
+    assert merged[0].text == "same"
+    assert merged[0].task
+}
+
+test "merge combines disjoint field edits and local wins field conflicts" {
+    let base = Vec.new<Note>()
+    base.push(mk_note(1u64, "original".clone(), false, false))
+    let local = Vec.new<Note>()
+    local.push(mk_note(1u64, "local title".clone(), false, true))
+    let disk = Vec.new<Note>()
+    disk.push(mk_note(1u64, "disk title".clone(), true, false))
+    let merged = merge_notes(base, local, disk)
+    assert merged.len() == 1u64
+    assert merged[0].id == 1u64
+    assert merged[0].text == "local title" // both changed text locally wins
+    assert merged[0].task // local changed task, disk left false
+    assert merged[0].done // disk changed done, local left false
+}
+
+test "merge keeps a base tombstone dead even when both sides edit text" {
+    let base = Vec.new<Note>()
+    base.push(mk_tombstone(1u64))
+    let local = Vec.new<Note>()
+    local.push(mk_note(1u64, "stale local".clone(), true, true))
+    let disk = Vec.new<Note>()
+    disk.push(mk_note(1u64, "stale disk".clone(), false, false))
+    let merged = merge_notes(base, local, disk)
+    assert merged.len() == 1u64
+    assert merged[0].deleted
+    assert merged[0].id == 1u64
+    assert next_note_id(merged) == 2u64
+}
+
+test "merge preserves disk-only additions and assigns unique ids on multiple collisions" {
+    let base = Vec.new<Note>()
+    let local = Vec.new<Note>()
+    local.push(mk_note(1u64, "local one".clone(), false, false))
+    local.push(mk_note(2u64, "local two".clone(), true, true))
+    let disk = Vec.new<Note>()
+    disk.push(mk_note(1u64, "disk one".clone(), false, false))
+    disk.push(mk_note(2u64, "disk two".clone(), false, true))
+    disk.push(mk_note(7u64, "disk only".clone(), false, false))
+    let merged = merge_notes(base, local, disk)
+    assert merged.len() == 5u64
+    let seen = Vec.new<u64>()
+    let texts = Vec.new<str>()
+    for i in 0..merged.len() {
+        for j in 0..seen.len() {
+            assert seen[j] != merged[i].id
+        }
+        seen.push(merged[i].id)
+        texts.push(merged[i].text.clone())
+    }
+    let has_disk_one = false
+    let has_local_one = false
+    let has_disk_only = false
+    let has_local_two = false
+    for i in 0..texts.len() {
+        if texts[i] == "disk one" { has_disk_one = true }
+        if texts[i] == "local one" { has_local_one = true }
+        if texts[i] == "disk only" { has_disk_only = true }
+        if texts[i] == "local two" { has_local_two = true }
+    }
+    assert has_disk_one
+    assert has_local_one
+    assert has_disk_only
+    assert has_local_two
+    assert next_note_id(merged) == 10u64
+}
+
+test "pair code normalization handles compact, prefixed, and degenerate inputs" {
+    assert normalize_pair_code("sangabcd1234ef01") == "SANG-ABCD-1234-EF01"
+    assert normalize_pair_code("sang abcd 1234 ef01") == "SANG-ABCD-1234-EF01"
+    assert normalize_pair_code("ABCD1234EF01") == "SANG-ABCD-1234-EF01"
+    assert normalize_pair_code("1234") == "SANG-1234"
+    assert normalize_pair_code("SANG-") == "SANG-"
+    assert !is_strong_pair_code("SANG-")
+    assert !is_strong_pair_code("SANG-ABCD-1234-EF0")
+    assert !is_strong_pair_code("SANG-ABCD-1234-EF012")
 }

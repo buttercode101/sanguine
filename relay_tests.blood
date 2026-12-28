@@ -7,10 +7,22 @@ fn body_text(resp: http.Response) -> str {
     }
 }
 
-test "relay gates dashboard and snapshot behind the pair code" {
-    provide { std.sys.Host, RelayApp } {
+fn json_post(path: str, body: str) -> http.Response needs { http.App } {
+    http.call(.Post, path, "Content-Type: application/json\r\n", body)
+}
+
+test "relay gates dashboard and JSON endpoints behind the pair code" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, RelayApp } {
+        let t = std.test.TempDir.with_prefix("sanguine-relay-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
         let data = ensure_workspace()
         let expected = workspace_pair_code(data)
+        data.notes.push(Note { id: 1u64, text: "visible relay note".clone(), done: false, task: false, deleted: false })
+        data.notes.push(Note { id: 2u64, text: "hidden tombstone".clone(), done: false, task: false, deleted: true })
+        data.notes.push(Note { id: 3u64, text: "open relay task".clone(), done: false, task: true, deleted: false })
+        data.active_file = "".clone()
+        assert save_workspace_cas(data, data.revision) == SaveOutcome.Both
 
         let home = http.call(.Get, "/")
         assert home.status == 401
@@ -20,6 +32,11 @@ test "relay gates dashboard and snapshot behind the pair code" {
         assert home.header("X-Content-Type-Options") is Some("nosniff")
         assert home.header("X-Frame-Options") is Some("DENY")
         assert home.header("Cache-Control") is Some("no-store")
+        assert home.header("Referrer-Policy") is Some("no-referrer")
+        match home.header("Content-Security-Policy") {
+            .Some(csp) => assert csp.contains("default-src 'none'"),
+            .None => assert false,
+        }
 
         let wrong = http.call(.Get, "/?pair=SANG-0000")
         assert wrong.status == 401
@@ -32,6 +49,11 @@ test "relay gates dashboard and snapshot behind the pair code" {
         assert page.contains("SANGUINE RELAY")
         assert page.contains("http-equiv=\"refresh\"")
         assert page.contains(expected)
+        assert page.contains("visible relay note")
+        assert page.contains("open relay task")
+        assert !page.contains("hidden tombstone")
+        assert !page.contains("class=\"tag\">#2</span>")
+        assert query_home.header("Cache-Control") is Some("no-store")
 
         let header_home = http.call(.Get, "/", "X-Sanguine-Pair: ${expected}\r\n")
         assert header_home.status == 200
@@ -44,8 +66,14 @@ test "relay gates dashboard and snapshot behind the pair code" {
         let snapshot = http.call(.Get, "/snapshot.json?pair=${expected}")
         assert snapshot.status == 200
         assert snapshot.content_type.contains("application/json")
-        let decoded = std.json.decode<WorkspaceData>(body_text(snapshot))?
+        let snapshot_body = body_text(snapshot)
+        assert !snapshot_body.contains(expected)
+        let decoded = std.json.decode<WorkspaceData>(snapshot_body)?
         assert decoded.version == WORKSPACE_VERSION
+        assert decoded.pair_code == ""
+        assert decoded.notes.len() == 2u64
+        assert decoded.notes[0].text == "visible relay note"
+        assert decoded.notes[1].text == "open relay task"
 
         let health = http.call(.Get, "/health")
         assert health.status == 200
@@ -54,24 +82,241 @@ test "relay gates dashboard and snapshot behind the pair code" {
 
         let missing = http.call(.Get, "/nope")
         assert missing.status == 404
+        let wrong_method = http.call(.Post, "/")
+        assert wrong_method.status == 405
 
-        // Machine-readable API endpoints (agent-facing).
         let api_denied = http.call(.Get, "/api/state.json")
         assert api_denied.status == 401
+        assert body_text(api_denied).contains("pair code required")
 
         let api_state = http.call(.Get, "/api/state.json?pair=${expected}")
         assert api_state.status == 200
         assert api_state.content_type.contains("application/json")
-        let decoded_state = std.json.decode<WorkspaceData>(body_text(api_state))?
+        let state_body = body_text(api_state)
+        assert !state_body.contains(expected)
+        let decoded_state = std.json.decode<WorkspaceData>(state_body)?
         assert decoded_state.version == WORKSPACE_VERSION
+        assert decoded_state.pair_code == ""
+        assert decoded_state.notes.len() == 2u64
 
         let api_notes = http.call(.Get, "/api/notes.json?pair=${expected}")
         assert api_notes.status == 200
         assert api_notes.content_type.contains("application/json")
+        let notes_body = body_text(api_notes)
+        assert !notes_body.contains("hidden tombstone")
+        assert notes_body.contains("visible relay note")
+        assert notes_body.contains("open relay task")
+        let decoded_notes = std.json.decode<Vec<Note>>(notes_body)?
+        assert decoded_notes.len() == 2u64
+        assert !decoded_notes[0].deleted
+        assert !decoded_notes[1].deleted
+        let api_notes_denied = http.call(.Get, "/api/notes.json")
+        assert api_notes_denied.status == 401
 
         let api_files = http.call(.Get, "/api/files.json?pair=${expected}")
         assert api_files.status == 200
         assert api_files.content_type.contains("application/json")
+        let api_files_denied = http.call(.Get, "/api/files.json")
+        assert api_files_denied.status == 401
+    }
+}
+
+test "relay fails closed when the stored pair code is weak or legacy" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, RelayApp } {
+        let t = std.test.TempDir.with_prefix("sanguine-relay-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let data = ensure_workspace()
+        data.pair_code = "SANG-9001".clone()
+        assert save_workspace(data) == SaveOutcome.Both
+        // Even the exact stored token must not unlock when it fails the strong-token policy.
+        let exact = http.call(.Get, "/?pair=SANG-9001")
+        assert exact.status == 401
+        let snapshot = http.call(.Get, "/snapshot.json?pair=SANG-9001")
+        assert snapshot.status == 401
+        let write = json_post("/api/write.json?pair=SANG-9001", "{\"action\":\"note\",\"text\":\"nope\"}")
+        assert write.status == 401
+
+        // An entirely blank stored token must also deny access to its derived fallback.
+        data.pair_code = "".clone()
+        data.active_file = "main.blood".clone()
+        assert save_workspace(data) == SaveOutcome.Both
+        let fallback = derive_pair_code("main.blood")
+        let derived = http.call(.Get, "/?pair=${fallback}")
+        assert derived.status == 401
+    }
+}
+
+test "relay write endpoint validates input and appends notes and tasks atomically" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, RelayApp } {
+        let t = std.test.TempDir.with_prefix("sanguine-relay-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let data = ensure_workspace()
+        let code = workspace_pair_code(data)
+        data.notes.push(Note { id: 5u64, text: "deleted high id".clone(), done: false, task: false, deleted: true })
+        data.notes.push(Note { id: 2u64, text: "existing".clone(), done: false, task: false, deleted: false })
+        assert save_workspace_cas(data, data.revision) == SaveOutcome.Both
+        let seeded_rev = load_workspace().revision
+        let auth = "/api/write.json?pair=${code}"
+
+        let unauth = json_post("/api/write.json", "{\"action\":\"note\",\"text\":\"x\"}")
+        assert unauth.status == 401
+        assert body_text(unauth).contains("pair code required")
+
+        let malformed = json_post(auth, "{not json")
+        assert malformed.status == 400
+        assert body_text(malformed).contains("bad json")
+
+        let unknown = json_post(auth, "{\"action\":\"delete\",\"text\":\"x\"}")
+        assert unknown.status == 400
+        assert body_text(unknown).contains("unknown action")
+
+        let empty = json_post(auth, "{\"action\":\"note\",\"text\":\"\"}")
+        assert empty.status == 400
+        assert body_text(empty).contains("note text required")
+        let blank = json_post(auth, "{\"action\":\"task\",\"text\":\"   \\n\\t \"}")
+        assert blank.status == 400
+        assert body_text(blank).contains("note text required")
+        assert load_workspace().revision == seeded_rev
+
+        let created = json_post(auth, "{\"action\":\"note\",\"text\":\"from relay\"}")
+        assert created.status == 200
+        assert created.content_type.contains("application/json")
+        let created_body = body_text(created)
+        assert !created_body.contains(code)
+        let created_data = std.json.decode<WorkspaceData>(created_body)?
+        assert created_data.pair_code == ""
+        assert created_data.revision == seeded_rev + 1u32
+        let found_new = false
+        for i in 0..created_data.notes.len() {
+            assert !created_data.notes[i].deleted
+            if created_data.notes[i].id == 6u64 && created_data.notes[i].text == "from relay" && !created_data.notes[i].task {
+                found_new = true
+            }
+        }
+        assert found_new
+        assert created_data.notes.len() == 2u64
+
+        let on_disk = load_workspace()
+        assert on_disk.revision == seeded_rev + 1u32
+        assert on_disk.notes.len() == 3u64
+        assert on_disk.notes[0].deleted
+        assert visible_note_count(on_disk.notes) == 2u64
+
+        let task_resp = json_post(auth, "{\"action\":\"task\",\"text\":\"relay task\"}")
+        assert task_resp.status == 200
+        let task_data = std.json.decode<WorkspaceData>(body_text(task_resp))?
+        assert task_data.revision == seeded_rev + 2u32
+        let found_task = false
+        for i in 0..task_data.notes.len() {
+            if task_data.notes[i].id == 7u64 && task_data.notes[i].text == "relay task" && task_data.notes[i].task && !task_data.notes[i].done {
+                found_task = true
+            }
+        }
+        assert found_task
+        let final_disk = load_workspace()
+        assert final_disk.notes.len() == 4u64
+        assert final_disk.notes[0].deleted
+        assert visible_note_count(final_disk.notes) == 3u64
+        assert task_count(final_disk.notes) == 1u64
+    }
+}
+
+test "relay write enforces body, text, capacity, conflict, and corrupt-workspace limits" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, RelayApp } {
+        let t = std.test.TempDir.with_prefix("sanguine-relay-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let data = ensure_workspace()
+        let code = workspace_pair_code(data)
+        let auth = "/api/write.json?pair=${code}"
+
+        // Declared Content-Length over the limit fails before decoding the body.
+        let declared_body = std.text.with_capacity(70000u64)
+        let d = 0u64
+        while d < 70000u64 {
+            std.text.push(mut declared_body, "z")
+            d += 1u64
+        }
+        let declared = http.call(.Post, auth, "Content-Type: application/json\r\nContent-Length: 70000\r\n", declared_body)
+        assert declared.status == 413
+        assert body_text(declared).contains("request too large")
+
+        // Oversized actual body is rejected even without a Content-Length header.
+        let huge = std.text.with_capacity(MAX_RELAY_BODY_BYTES + 16u64)
+        let i = 0u64
+        while i < MAX_RELAY_BODY_BYTES + 1u64 {
+            std.text.push(mut huge, "x")
+            i += 1u64
+        }
+        let oversized = json_post(auth, huge)
+        assert oversized.status == 413
+        assert body_text(oversized).contains("request too large")
+
+        // Direct payload validation catches note text over MAX_NOTE_BYTES.
+        let loaded = load_workspace()
+        let too_long = std.text.with_capacity(MAX_NOTE_BYTES + 1u64)
+        let j = 0u64
+        while j < MAX_NOTE_BYTES + 1u64 {
+            std.text.push(mut too_long, "y")
+            j += 1u64
+        }
+        let long_resp = relay_write_response(loaded, WritePayload { action: "note".clone(), text: too_long, task: false })
+        assert long_resp.status == 413
+        assert body_text(long_resp).contains("note text too large")
+
+        // Capacity counts visible notes, not tombstones.
+        let full = load_workspace()
+        let k = 0u64
+        while k < MAX_NOTES + 2u64 {
+            full.notes.push(Note { id: k + 10u64, text: "".clone(), done: false, task: false, deleted: true })
+            k += 1u64
+        }
+        assert save_workspace(full) == SaveOutcome.Both
+        let beyond_tombs = json_post(auth, "{\"action\":\"note\",\"text\":\"still room\"}")
+        assert beyond_tombs.status == 200
+        let after_tomb = load_workspace()
+        assert visible_note_count(after_tomb.notes) == 1u64
+        assert after_tomb.notes.len() == MAX_NOTES + 3u64
+
+        // Reaching MAX_NOTES visible notes returns 429.
+        let capped = load_workspace()
+        let n = 0u64
+        while visible_note_count(capped.notes) < MAX_NOTES {
+            capped.notes.push(Note { id: 100000u64 + n, text: "n".clone(), done: false, task: false, deleted: false })
+            n += 1u64
+        }
+        let server_limit = relay_write_response(capped, WritePayload { action: "note".clone(), text: "over".clone(), task: false })
+        assert server_limit.status == 429
+        assert body_text(server_limit).contains("note limit reached")
+
+        // A snapshot taken before another writer advanced the revision returns 409.
+        let stale = load_workspace()
+        let other = load_workspace()
+        other.notes.push(Note { id: 500000u64, text: "concurrent".clone(), done: false, task: false, deleted: false })
+        assert save_workspace_cas(other, other.revision) == SaveOutcome.Both
+        let conflict = relay_write_response(stale, WritePayload { action: "note".clone(), text: "stale write".clone(), task: false })
+        assert conflict.status == 409
+        assert body_text(conflict).contains("revision conflict")
+        let after_conflict = load_workspace()
+        let has_conflict = false
+        let has_stale = false
+        for m in 0..after_conflict.notes.len() {
+            if after_conflict.notes[m].text == "concurrent" { has_conflict = true }
+            if after_conflict.notes[m].text == "stale write" { has_stale = true }
+        }
+        assert has_conflict
+        assert !has_stale
+
+        // A corrupt workspace makes persistence fail closed with 500 and leaves bytes intact.
+        std.sys.Fs.write_atomic(workspace_file_path(), "corrupt primary")?
+        std.sys.Fs.write_atomic(workspace_backup_path(), "corrupt backup")?
+        let failed = relay_write_response(stale, WritePayload { action: "note".clone(), text: "should fail".clone(), task: false })
+        assert failed.status == 500
+        assert body_text(failed).contains("write failed")
+        assert std.sys.Fs.read_text(workspace_file_path())? == "corrupt primary"
+        assert std.sys.Fs.read_text(workspace_backup_path())? == "corrupt backup"
     }
 }
 
@@ -84,6 +329,7 @@ test "workspace pair code is deterministic" {
         open_files: Vec.new(),
         history: Vec.new(),
         version: WORKSPACE_VERSION,
+        revision: 0u32,
     }
     let a = workspace_pair_code(data)
     let b = workspace_pair_code(data)
@@ -91,11 +337,17 @@ test "workspace pair code is deterministic" {
     assert a.starts_with("SANG-")
 }
 
-test "query parser decodes pair values" {
+test "query parser decodes pair values and malformed escapes safely" {
     assert query_value("pair=SANG-ABCD&x=1", "pair") == "SANG-ABCD"
     assert query_value("x=1&pair=sang%2Dabcd", "pair") == "sang-abcd"
+    assert query_value("pair=a%20b", "pair") == "a b"
     assert query_value("a+b=c+d", "a b") == "c d"
     assert query_value("other=1", "pair") == ""
+    assert query_value("pair=%2", "pair") == "%2"
+    assert query_value("pair=%ZZ", "pair") == "%ZZ"
+    assert query_value("pair=%E2%9C%93", "pair") == "%E2%9C%93"
+    assert query_value("pair=first&pair=second", "pair") == "first"
+    assert query_value("", "pair") == ""
 }
 
 test "relay unlock page escapes and hides the pair code" {
@@ -103,6 +355,7 @@ test "relay unlock page escapes and hides the pair code" {
     assert page.contains("Pair code required")
     assert !page.contains("● LIVE")
     assert !page.contains("did not match")
+    assert page.contains("action=\"/\"")
     let wrong = relay_unlock_html(true)
     assert wrong.contains("did not match")
 }

@@ -12,6 +12,7 @@ pub enum IntentKind {
     Note,
     Task,
     Done,
+    Delete,
     Mode,
     Share,
     Pair,
@@ -26,6 +27,11 @@ pub enum IntentKind {
 
 pub const COMMANDS_FILE: str = ".sanguine/commands.json"
 pub const MAX_COMMANDS_BYTES: u64 = 65536u64
+
+/// Path to the persisted command catalog, honoring `$SANGUINE_WORKSPACE_DIR`.
+pub fn commands_path() -> str needs { std.sys.Env } {
+    "${workspace_dir()}/commands.json"
+}
 
 /// Storage safety limits (Finding 5).
 pub const MAX_NOTES: u64 = 4096u64
@@ -52,6 +58,8 @@ fn default_command_catalog() -> Vec<PaletteCommand> {
     out.push(PaletteCommand { label: "command: Close buffer (discard)".clone(), query: "/close!".clone() })
     out.push(PaletteCommand { label: "command: Add note…".clone(), query: "/note ".clone() })
     out.push(PaletteCommand { label: "command: Add task…".clone(), query: "/todo ".clone() })
+    out.push(PaletteCommand { label: "command: Toggle note/task…".clone(), query: "/done ".clone() })
+    out.push(PaletteCommand { label: "command: Delete note/task…".clone(), query: "/delete ".clone() })
     out.push(PaletteCommand { label: "command: Toggle theme".clone(), query: "/theme".clone() })
     out.push(PaletteCommand { label: "command: Go to line…".clone(), query: "/goto ".clone() })
     out.push(PaletteCommand { label: "command: Find in file…".clone(), query: "/find ".clone() })
@@ -77,9 +85,10 @@ fn default_command_catalog() -> Vec<PaletteCommand> {
     out
 }
 
-/// Loads the command catalog from `.sanguine/commands.json` if present.
-fn load_command_catalog() -> Vec<PaletteCommand> needs { std.sys.Fs } {
-    let bytes = try { std.sys.Fs.read_regular_bounded(COMMANDS_FILE, MAX_COMMANDS_BYTES + 1u64)? } catch { _ => return default_command_catalog() }
+/// Loads the command catalog from the workspace directory if present.
+fn load_command_catalog() -> Vec<PaletteCommand> needs { std.sys.Fs, std.sys.Env } {
+    let path = commands_path()
+    let bytes = try { std.sys.Fs.read_regular_bounded(path, MAX_COMMANDS_BYTES + 1u64)? } catch { _ => return default_command_catalog() }
     if bytes.len() > MAX_COMMANDS_BYTES { return default_command_catalog() }
     let text = try { bytes.into_str()? } catch { _ => return default_command_catalog() }
     if text.trim().len() == 0 { return default_command_catalog() }
@@ -100,17 +109,18 @@ fn load_command_catalog() -> Vec<PaletteCommand> needs { std.sys.Fs } {
     }
 }
 
-/// Persists the default command catalog to `.sanguine/commands.json`.
-pub fn save_command_catalog() -> bool needs { std.sys.Fs } {
+/// Persists the default command catalog into the workspace directory.
+pub fn save_command_catalog() -> bool needs { std.sys.Fs, std.sys.Env } {
     let entries = default_command_catalog()
     let out = Vec.with_capacity<CommandEntry>(entries.len())
     for i in 0..entries.len() {
         out.push(CommandEntry { label: entries[i].label.clone(), query: entries[i].query.clone() })
     }
     let body = std.json.encode_pretty(CommandList { commands: out })
+    let dir = workspace_dir()
     try {
-        std.sys.Fs.make_dir_all(".sanguine")?
-        std.sys.Fs.write_atomic(".sanguine/commands.json", body)?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(commands_path(), body)?
         true
     } catch {
         _ => false
@@ -150,6 +160,10 @@ pub struct Note {
     pub text: str
     pub done: bool
     pub task: bool = false
+    /// Tombstone marker used by concurrent merge so a deleted note can never be resurrected
+    /// by an older writer. Tombstones stay in the list (hiding them from UI views) so numeric
+    /// ids are never reused while a stale peer may still reference them.
+    pub deleted: bool = false
 }
 
 @derive(Eq, Show)
@@ -190,7 +204,7 @@ fn after_prefix(s: str, prefix: str) -> str {
     if has_prefix(s, prefix) {
         s[n..].trim()
     } else {
-        s
+        ""
     }
 }
 
@@ -282,6 +296,15 @@ pub fn plan(raw: str) -> Intent {
     }
     if has_prefix(s, "/done ") {
         return make(.Done, after_prefix(s, "/done "), "Complete task")
+    }
+    if has_prefix(s, "/delete ") {
+        return make(.Delete, after_prefix(s, "/delete "), "Delete note/task")
+    }
+    if has_prefix(s, "/del ") {
+        return make(.Delete, after_prefix(s, "/del "), "Delete note/task")
+    }
+    if has_prefix(s, "/rm ") {
+        return make(.Delete, after_prefix(s, "/rm "), "Delete note/task")
     }
     if has_prefix(s, "/git ") {
         return make(.Run, after_prefix(s, "/git "), "Run git command")
@@ -466,6 +489,16 @@ pub fn plan(raw: str) -> Intent {
     if s == "done" || s == "complete task" || s == "toggle task" || s == "mark done" {
         return make(.Done, "", "Complete task")
     }
+    // Delete aliases
+    if s.starts_with("delete note ") || s.starts_with("delete task ") || s.starts_with("remove note ") || s.starts_with("remove task ") {
+        let at = s.find(" ") ?? 0u64
+        let after_kind = s[at + 1u64..].trim()
+        let id_at = after_kind.find(" ") ?? after_kind.len()
+        return make(.Delete, after_kind[id_at..].trim(), "Delete note/task")
+    }
+    if s == "delete" || s == "remove note" || s == "remove task" || s == "/delete" || s == "/del" || s == "/rm" {
+        return make(.Delete, "", "Delete note/task")
+    }
     // Palette aliases
     if s == "/palette" || s == "/files" || s == "/commands" || s == "palette" || s == "command palette" || s == "fuzzy find" || s == "quick open" {
         return make(.Palette, "", "Open command palette")
@@ -511,7 +544,7 @@ pub fn answer(question: str) -> str {
     }
     // Notes / tasks
     if q.contains("note") || q.contains("remember") || q.contains("capture") {
-        return "Use /note <text> to capture a note, /todo <text> to add a task, /done <id> to toggle completion, or Ctrl+3 for the notes board."
+        return "Use /note <text> to capture a note, /todo <text> to add a task, /done <id> to toggle completion, /delete <id> to remove one, or Ctrl+3 for the notes board."
     }
     // Testing
     if q.contains("test") {
@@ -559,7 +592,7 @@ pub fn answer(question: str) -> str {
     }
     // Notes board
     if q.contains("notes") || q.contains("tasks") || q.contains("todo") || q.contains("board") {
-        return "Use /note <text> for notes, /todo <text> for tasks, /done <id> to toggle, Ctrl+3 for the notes board."
+        return "Use /note <text> for notes, /todo <text> for tasks, /done <id> to toggle, /delete <id> to remove, Ctrl+3 for the notes board."
     }
     // Relay
     if q.contains("relay") || q.contains("share") || q.contains("dashboard") {
@@ -636,7 +669,7 @@ pub fn mode_from_name(raw: str) -> Option<Mode> {
 pub fn done_count(notes: Vec<Note>) -> u64 {
     let n = 0u64
     for item in notes {
-        if item.done { n += 1 }
+        if !item.deleted && item.done { n += 1 }
     }
     n
 }
@@ -644,7 +677,25 @@ pub fn done_count(notes: Vec<Note>) -> u64 {
 pub fn task_count(notes: Vec<Note>) -> u64 {
     let n = 0u64
     for item in notes {
-        if item.task { n += 1 }
+        if !item.deleted && item.task { n += 1 }
+    }
+    n
+}
+
+/// Notes and tasks that are not tombstones. Tombstones are retained in storage so concurrent
+/// merges and stale peers cannot resurrect deleted items, but every user-facing view hides them.
+pub fn visible_notes(notes: Vec<Note>) -> Vec<Note> {
+    let out = Vec.with_capacity<Note>(notes.len())
+    for i in 0..notes.len() {
+        if !notes[i].deleted { out.push(notes[i].clone()) }
+    }
+    out
+}
+
+pub fn visible_note_count(notes: Vec<Note>) -> u64 {
+    let n = 0u64
+    for i in 0..notes.len() {
+        if !notes[i].deleted { n += 1u64 }
     }
     n
 }
@@ -657,11 +708,25 @@ pub fn next_note_id(notes: Vec<Note>) -> u64 {
     max + 1u64
 }
 
-/// Toggles the done flag on the item with `id`; returns true when an item changed.
+/// Toggles the done flag on the visible item with `id`; returns true when an item changed.
 pub fn toggle_note(mut notes: Vec<Note>, id: u64) -> bool {
     for i in 0..notes.len() {
-        if notes[i].id == id {
+        if notes[i].id == id && !notes[i].deleted {
             notes[i].done = !notes[i].done
+            return true
+        }
+    }
+    false
+}
+
+/// Tombstones a note/task in place so concurrent writers cannot resurrect it. The id is kept
+/// reserved in the list so it is never reused.
+pub fn delete_note(mut notes: Vec<Note>, id: u64) -> bool {
+    for i in 0..notes.len() {
+        if notes[i].id == id && !notes[i].deleted {
+            notes[i].deleted = true
+            notes[i].text = ""
+            notes[i].done = false
             return true
         }
     }
@@ -693,6 +758,7 @@ pub fn help_lines() -> Vec<str> {
     out.push("/goto <line>                jump to a line in the active buffer")
     out.push("/note <text>  /todo <text>  capture a note or task")
     out.push("/done <id>                  toggle a note/task by id")
+    out.push("/delete <id>                delete a note/task (tombstoned for safe merges)")
     out.push("/mode editor|terminal|notes|relay   switch workspace")
     out.push("/share                      start or stop the remote relay")
     out.push("/pair <code>                verify the workspace pair code")
@@ -712,7 +778,7 @@ pub fn help_lines() -> Vec<str> {
 }
 
 /// Static command entries shown in the fuzzy palette alongside workspace files.
-pub fn command_catalog() -> Vec<PaletteCommand> needs { std.sys.Fs } {
+pub fn command_catalog() -> Vec<PaletteCommand> needs { std.sys.Fs, std.sys.Env } {
     load_command_catalog()
 }
 

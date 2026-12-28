@@ -56,7 +56,7 @@ fn cli_lan() -> bool needs { std.sys.Env } {
 }
 
 fn print_usage() needs { std.sys.Stdio } {
-    let usage = "Sanguine $APP_VERSION — local terminal, editor, notes, intent bar, and relay\n\nUsage:\n  sanguine                          launch the TUI workspace\n  sanguine relay [--port N] [--lan] start the HTTP relay (localhost by default; --lan binds all interfaces)\n  sanguine snapshot [--redacted]    print the workspace JSON snapshot\n  sanguine pair                      print the workspace pair code\n  sanguine doctor                    check workspace health\n  sanguine --version                 show version\n  sanguine --help                    show this help\n"
+    let usage = "Sanguine $APP_VERSION — local terminal, editor, notes, intent bar, and relay\n\nUsage:\n  sanguine                          launch the TUI workspace\n  sanguine relay [--port N] [--lan] start the HTTP relay (localhost by default; --lan binds all interfaces)\n  sanguine snapshot [--redacted]    print the workspace JSON snapshot\n  sanguine pair                      print the workspace pair code\n  sanguine doctor                    check workspace health\n  sanguine recover --confirm        archive corrupt/unreadable workspace files and reset (explicit confirmation required)\n  sanguine --version                 show version\n  sanguine --help                    show this help\n"
     let _ = try { std.sys.Stdio.write_out(usage)? } catch { _ => () }
 }
 
@@ -115,6 +115,8 @@ fn cli_redacted() -> bool needs { std.sys.Env } {
 
 fn run_snapshot(redacted: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Env } {
     let data = ensure_workspace()
+    // Public snapshots hide internal tombstones; the on-disk workspace keeps them for safe merges.
+    data.notes = visible_notes(data.notes)
     // Diagnostics-safe mode: hide the pair token so `sanguine snapshot --redacted` output can be
     // shared in bug reports without leaking the relay credential.
     if redacted {
@@ -125,6 +127,47 @@ fn run_snapshot(redacted: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
     if ok { 0u8 } else { 1u8 }
 }
 
+fn cli_confirm() -> bool needs { std.sys.Env } {
+    let confirmed = false
+    let i = 0u64
+    while i < 12u64 {
+        let cur = match std.sys.Env.arg(i) {
+            .Some(a) => a,
+            .None => break,
+        }
+        if cur == "--confirm" || cur == "--yes" { confirmed = true }
+        i += 1u64
+    }
+    confirmed
+}
+
+/// Explicit workspace reset: never triggered implicitly by startup/doctor. Without `--confirm`
+/// it only reports corruption and leaves all bytes on disk intact; with `--confirm` it archives
+/// existing files as `.corrupt` siblings (when present) and writes a fresh workspace.
+fn run_recover(confirm: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Env } {
+    let report = load_workspace_report()
+    if !confirm {
+        if report.health is .Corrupt {
+            let msg = "Sanguine workspace files are corrupt and were left untouched.\nRun `sanguine recover --confirm` to archive them as `.corrupt` siblings and start fresh.\n"
+            let _ = try { std.sys.Stdio.write_out(msg)? } catch { _ => () }
+            return 1u8
+        }
+        let ok_msg = "Sanguine workspace is readable; no recovery needed. Use `sanguine recover --confirm` to force an archival reset.\n"
+        let _ = try { std.sys.Stdio.write_out(ok_msg)? } catch { _ => () }
+        return 0u8
+    }
+    let ok = recover_workspace()
+    if ok {
+        let line = "Recovered Sanguine workspace: existing files (if any) archived as .corrupt, fresh workspace and pair code written.\n"
+        let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
+        0u8
+    } else {
+        let line = "Recovery failed: could not generate a strong pair code or write the workspace.\n"
+        let _ = try { std.sys.Stdio.write_out(line)? } catch { _ => () }
+        1u8
+    }
+}
+
 fn run_pair() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Env } {
     let data = ensure_workspace()
     let code = workspace_pair_code(data)
@@ -133,20 +176,46 @@ fn run_pair() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.E
     if ok { 0u8 } else { 1u8 }
 }
 
-fn run_doctor() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Random, std.sys.Env } {
+fn run_doctor() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } {
     let problems: Vec<str> = Vec.new()
-    let loaded = ensure_workspace()
-    if !is_strong_pair_code(loaded.pair_code) {
+    // Diagnostics are strictly read-only: never call ensure_workspace(), never normalize, and
+    // never repair files here. Corrupt evidence stays byte-for-byte intact until explicit recovery.
+    let report = load_workspace_report()
+    let loaded = report.data
+    let corrupt = report.health is .Corrupt
+    let recovered = report.health is .RecoveredFromBackup
+    let missing = report.health is .Missing
+    if corrupt {
+        problems.push("workspace files are corrupt and were preserved untouched; run `sanguine recover --confirm` to archive and reset")
+    }
+    if recovered {
+        problems.push("primary workspace is unreadable; using the valid backup (restart Sanguine to repair, or `sanguine recover --confirm` to reset)")
+    }
+    if !corrupt && !missing && !is_strong_pair_code(loaded.pair_code) {
         problems.push("pair code weak or missing (restart Sanguine to regenerate it)")
     }
     let pid = read_relay_pid() ?? 0u64
-    let relay_alive = pid > 0u64 && process_alive(pid)
-    let lines_out = Vec.with_capacity<str>(16)
+    let relay_alive = pid > 0u64 && relay_identity_ok(pid)
+    let lines_out = Vec.with_capacity<str>(18)
     lines_out.push("Sanguine $APP_VERSION doctor")
-    let ws_exists = std.sys.Fs.exists(WORKSPACE_FILE) ?? false
-    let ws_label = if ws_exists { "present" } else { "missing" }
+    let ws_path = workspace_file_path()
+    let ws_exists = std.sys.Fs.exists(ws_path) ?? false
+    let ws_label = if corrupt {
+        "corrupt (preserved untouched; run `sanguine recover --confirm`)"
+    } else if ws_exists {
+        "present"
+    } else {
+        "missing"
+    }
     lines_out.push(concat("workspace file: ", ws_label))
-    lines_out.push("notes: ${loaded.notes.len()} tasks: ${task_count(loaded.notes)} done: ${done_count(loaded.notes)}")
+    let health_label = match report.health {
+        .Healthy => "healthy",
+        .RecoveredFromBackup => "recovered from backup",
+        .Missing => "missing",
+        .Corrupt => "corrupt",
+    }
+    lines_out.push(concat("workspace health: ", health_label))
+    lines_out.push("notes: ${visible_note_count(loaded.notes)} tasks: ${task_count(loaded.notes)} done: ${done_count(loaded.notes)}")
     // Never print the pair token in diagnostics; show only its strength so the relay credential
     // cannot leak into logs, screenshots, or pasted bug reports. `sanguine pair` reveals it.
     if is_strong_pair_code(loaded.pair_code) {
@@ -173,7 +242,8 @@ fn run_doctor() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sy
         std.text.push(mut body, "\n")
     }
     let ok = try { std.sys.Stdio.write_out(body)?; true } catch { _ => false }
-    if ok { 0u8 } else { 1u8 }
+    if !ok { return 1u8 }
+    if problems.len() > 0 { 1u8 } else { 0u8 }
 }
 
 pub fn main() -> u8 {
@@ -194,6 +264,8 @@ pub fn main() -> u8 {
             run_pair()
         } else if first == "doctor" {
             run_doctor()
+        } else if first == "recover" {
+            run_recover(cli_confirm())
         } else {
             run_tui()
         }

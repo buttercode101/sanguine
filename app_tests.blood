@@ -50,6 +50,7 @@ fn sample_state() -> AppState {
         history_draft: "".clone(),
         terminal_log: Vec.new(),
         terminal_scroll: 0u64,
+        base_notes: data.notes.clone(),
         data,
         relay_running: false,
         relay_port: 8787u16,
@@ -119,7 +120,10 @@ test "terminal, notes, relay and help panes render" {
 }
 
 test "command bar types and opens help" {
-    provide { std.sys.Host } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("sanguine-app-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
         let state = sample_state()
         state.mode = .Terminal
         state.focus = .Command
@@ -136,7 +140,10 @@ test "command bar types and opens help" {
 }
 
 test "editor keys insert newline and move focus" {
-    provide { std.sys.Host } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("sanguine-app-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
         let state = sample_state()
         state.buffers[0].text = "".clone()
         state.buffers[0].saved_text = "".clone()
@@ -161,7 +168,10 @@ test "editor keys insert newline and move focus" {
 }
 
 test "editor undo and redo restore text and dirty state" {
-    provide { std.sys.Host } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("sanguine-app-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
         let state = sample_state()
         state.buffers[0].text = "".clone()
         state.buffers[0].saved_text = "".clone()
@@ -182,7 +192,10 @@ test "editor undo and redo restore text and dirty state" {
 }
 
 test "buffer cycling and dirty close guard work" {
-    provide { std.sys.Host } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("sanguine-app-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
         let state = sample_state()
         state.buffers.push(sample_buffer("logic.blood", "fn logic() {}".clone()))
         let rx: [u8] = [0u8; 1]
@@ -202,7 +215,10 @@ test "buffer cycling and dirty close guard work" {
 }
 
 test "fuzzy palette filters files and runs commands" {
-    provide { std.sys.Host } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("sanguine-app-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
         let state = sample_state()
         open_palette(mut state, "log")
         assert state.palette_open
@@ -219,7 +235,10 @@ test "fuzzy palette filters files and runs commands" {
 }
 
 test "find and goto move the active cursor" {
-    provide { std.sys.Host } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("sanguine-app-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
         let state = sample_state()
         handle_command(mut state, "/find main")
         assert state.buffers[0].cursor == 23u64
@@ -231,7 +250,10 @@ test "find and goto move the active cursor" {
 }
 
 test "natural language switches workspace without shell side effects" {
-    provide { std.sys.Host } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("sanguine-app-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
         let state = sample_state()
         handle_command(mut state, "open notes")
         assert state.mode is .Notes
@@ -250,4 +272,388 @@ test "theme toggle renders light theme without errors" {
     app.draw { mut v => draw(state, mut v) }
     assert app.contains("SANGUINE")
     assert app.contains("theme light")
+}
+
+test "notes tasks and delete persist through the command bar" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("sanguine-app-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let state = sample_state()
+        state.data.notes = Vec.new()
+        state.base_notes = Vec.new()
+        state.data.pair_code = "SANG-ABCD-1234-EF01".clone()
+        state.pair_code = "SANG-ABCD-1234-EF01".clone()
+        state.data.revision = 0u32
+        handle_command(mut state, "/note first note")
+        assert state.status.contains("Note #1 captured")
+        handle_command(mut state, "/todo second task")
+        assert state.status.contains("Task #2 added")
+        handle_command(mut state, "/done #2")
+        assert state.status.contains("Toggled #2")
+        handle_command(mut state, "/delete 1")
+        assert state.status_ok
+        assert state.status.contains("Deleted #1")
+        assert state.mode is .Notes
+        let disk = load_workspace()
+        assert disk.notes.len() == 2u64
+        assert disk.notes[0].id == 1u64
+        assert disk.notes[0].deleted
+        assert disk.notes[0].text == ""
+        assert disk.notes[1].id == 2u64
+        assert disk.notes[1].task
+        assert disk.notes[1].done
+        assert visible_note_count(disk.notes) == 1u64
+        let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(100u16, 30u16)
+        app.draw { mut v => draw(state, mut v) }
+        assert !app.contains("first note")
+        assert app.contains("second task")
+        assert app.contains("1 items · 1 tasks · 1 done")
+    }
+}
+
+test "delete command rejects missing and invalid ids" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("sanguine-app-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let state = sample_state()
+        handle_command(mut state, "/delete 99")
+        assert !state.status_ok
+        assert state.status.contains("No note or task with id #99")
+        handle_command(mut state, "/delete nope")
+        assert !state.status_ok
+        assert state.status.contains("must be a number")
+        handle_command(mut state, "/delete")
+        assert state.status_ok
+        assert state.status.contains("Use /delete <id>")
+    }
+}
+
+test "persist merges concurrent creations with colliding ids" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("sanguine-app-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let state = sample_state()
+        state.data = ensure_workspace()
+        state.base_notes = state.data.notes.clone()
+        state.pair_code = state.data.pair_code.clone()
+        let remote = load_workspace()
+        remote.notes.push(Note { id: 1u64, text: "remote note".clone(), done: false, task: false, deleted: false })
+        let remote_out = save_workspace_cas(remote, state.data.revision)
+        assert remote_out == SaveOutcome.Both
+        state.data.notes.push(Note { id: 1u64, text: "local note".clone(), done: false, task: false, deleted: false })
+        assert persist(mut state)
+        let disk = load_workspace()
+        assert disk.notes.len() == 2u64
+        let found_remote = false
+        let found_local = false
+        for i in 0..disk.notes.len() {
+            if disk.notes[i].text == "remote note" { found_remote = true }
+            if disk.notes[i].text == "local note" { found_local = true }
+        }
+        assert found_remote
+        assert found_local
+        assert disk.notes[0].id != disk.notes[1].id
+        assert state.data.revision == disk.revision
+    }
+}
+
+test "persist never resurrects a note deleted by a concurrent writer" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("sanguine-app-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let seed = ensure_workspace()
+        seed.notes.push(Note { id: 1u64, text: "base note".clone(), done: false, task: true, deleted: false })
+        assert save_workspace_cas(seed, seed.revision) == SaveOutcome.Both
+        let state = sample_state()
+        state.data = load_workspace()
+        state.base_notes = state.data.notes.clone()
+        state.pair_code = state.data.pair_code.clone()
+        assert state.data.notes.len() == 1u64
+        let remote = load_workspace()
+        assert delete_note(mut remote.notes, 1u64)
+        assert save_workspace_cas(remote, state.data.revision) == SaveOutcome.Both
+        state.data.notes[0].text = "stale local edit".clone()
+        assert persist(mut state)
+        let disk = load_workspace()
+        assert disk.notes.len() == 1u64
+        assert disk.notes[0].id == 1u64
+        assert disk.notes[0].deleted
+        assert disk.notes[0].text == ""
+        assert visible_note_count(disk.notes) == 0u64
+    }
+}
+
+test "persist fails loudly on corrupt workspace and leaves bytes intact" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("sanguine-app-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        std.sys.Fs.make_dir_all(t.path())?
+        std.sys.Fs.write_atomic(workspace_file_path(), "corrupt workspace")?
+        let state = sample_state()
+        state.data.revision = 0u32
+        state.pair_code = "SANG-ABCD-1234-EF01".clone()
+        state.data.pair_code = "SANG-ABCD-1234-EF01".clone()
+        handle_command(mut state, "/theme")
+        assert !state.status_ok
+        assert state.status.contains("Persistence failed")
+        assert std.sys.Fs.read_text(workspace_file_path())? == "corrupt workspace"
+    }
+}
+
+test "new_state initializes an isolated fresh workspace" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("sanguine-app-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let state = new_state()
+        assert is_strong_pair_code(state.pair_code)
+        assert state.status_ok
+        assert state.mode is .Terminal
+        assert workspace_health() is .Healthy
+        assert std.sys.Fs.exists(workspace_file_path()) ?? false
+        assert std.sys.Fs.exists(commands_path()) ?? false
+        let data = load_workspace()
+        assert data.pair_code == state.pair_code
+        assert data.revision == state.data.revision
+    }
+}
+
+test "new_state warns and preserves files when workspace is corrupt" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("sanguine-app-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        std.sys.Fs.make_dir_all(t.path())?
+        std.sys.Fs.write_atomic(workspace_file_path(), "bad workspace bytes")?
+        let state = new_state()
+        assert !state.status_ok
+        assert state.status.contains("corrupt")
+        assert state.status.contains("recover --confirm")
+        assert std.sys.Fs.read_text(workspace_file_path())? == "bad workspace bytes"
+        assert workspace_health() is .Corrupt
+    }
+}
+
+test "editor save writes the buffer and persists session" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("sanguine-app-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let state = sample_state()
+        state.data.pair_code = "SANG-ABCD-1234-EF01".clone()
+        state.pair_code = "SANG-ABCD-1234-EF01".clone()
+        let file_path = std.path.join(t.path(), "edited.txt")
+        state.buffers[0].path = file_path.clone()
+        state.buffers[0].text = "edited contents\n".clone()
+        state.buffers[0].dirty = true
+        save_active(mut state)
+        assert state.status_ok
+        assert !state.buffers[0].dirty
+        assert state.buffers[0].saved_text == "edited contents\n"
+        assert std.sys.Fs.read_text(file_path)? == "edited contents\n"
+        let disk = load_workspace()
+        assert disk.active_file == file_path
+        assert disk.open_files.len() == 1u64
+    }
+}
+
+test "palette exposes delete and status renders tombstones hidden" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("sanguine-app-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let state = sample_state()
+        open_palette(mut state, "delete note")
+        assert state.palette_open
+        let found_delete = false
+        for i in 0..state.palette_queries.len() {
+            if state.palette_queries[i] == "/delete " { found_delete = true }
+        }
+        assert found_delete
+        close_palette(mut state)
+        state.data.notes.push(Note { id: 88u64, text: "hidden secret".clone(), done: false, task: false, deleted: true })
+        state.mode = .Notes
+        let app: tui.TestApp<Msg> = tui.TestApp.new<Msg>(100u16, 30u16)
+        app.draw { mut v => draw(state, mut v) }
+        assert !app.contains("hidden secret")
+        assert !app.contains("#88")
+        assert app.contains("2 items")
+    }
+}
+
+test "add note reports the renumbered id after a concurrent merge" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("sanguine-app-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let state = sample_state()
+        state.data = ensure_workspace()
+        state.base_notes = state.data.notes.clone()
+        state.pair_code = state.data.pair_code.clone()
+        let remote = load_workspace()
+        remote.notes.push(Note { id: 1u64, text: "remote first".clone(), done: false, task: false, deleted: false })
+        assert save_workspace_cas(remote, state.data.revision) == SaveOutcome.Both
+        // Local planner also assigns id 1; persist must merge and assign id 2 to the local note.
+        handle_command(mut state, "/note local second")
+        assert state.status_ok
+        assert state.status == "Note #2 captured."
+        assert state.data.notes.len() == 2u64
+        let local_id = 0u64
+        for i in 0..state.data.notes.len() {
+            if state.data.notes[i].text == "local second" { local_id = state.data.notes[i].id }
+        }
+        assert local_id == 2u64
+        assert state.data.notes[0].id != state.data.notes[1].id
+        let disk = load_workspace()
+        assert disk.notes.len() == 2u64
+        assert state.data.revision == disk.revision
+    }
+}
+
+test "command history recalls entries and restores the draft" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("sanguine-app-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let state = sample_state()
+        state.mode = .Terminal
+        state.focus = .Command
+        handle_command(mut state, "/theme")
+        handle_command(mut state, "open notes")
+        assert state.history.len() == 2u64
+        assert state.history[0] == "/theme"
+        assert state.history[1] == "open notes"
+        state.input.set_text("draft text".clone())
+        let rx: [u8] = [0u8; 1]
+        let _ = on_event(mut state, key_event(terminal.KEY_UP, 0u8), rx)
+        assert state.input.text() == "open notes"
+        let _ = on_event(mut state, key_event(terminal.KEY_UP, 0u8), rx)
+        assert state.input.text() == "/theme"
+        let _ = on_event(mut state, key_event(terminal.KEY_UP, 0u8), rx)
+        assert state.input.text() == "/theme"
+        let _ = on_event(mut state, key_event(terminal.KEY_DOWN, 0u8), rx)
+        assert state.input.text() == "open notes"
+        let _ = on_event(mut state, key_event(terminal.KEY_DOWN, 0u8), rx)
+        assert state.input.text() == "draft text"
+    }
+}
+
+test "new, edit, and save commands write files and persist buffer session" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("sanguine-app-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let state = sample_state()
+        state.buffers = Vec.new()
+        state.active = 0u64
+        let path = std.path.join(t.path(), "created.txt")
+        handle_command(mut state, "/new ${path}")
+        assert state.status_ok
+        assert active_path(state) == path
+        assert std.sys.Fs.exists(path) ?? false
+        assert state.buffers[0].dirty == false
+        let rx: [u8] = [0u8; 1]
+        let word = "hello"
+        for i in 0..word.len() {
+            let _ = on_event(mut state, key_event(word.byte(i).to_u32(), 0u8), rx)
+        }
+        assert state.buffers[0].text == "hello"
+        assert state.buffers[0].dirty
+        handle_command(mut state, "/save")
+        assert state.status_ok
+        assert !state.buffers[0].dirty
+        assert std.sys.Fs.read_text(path)? == "hello"
+        let disk = load_workspace()
+        assert disk.active_file == path
+        assert disk.open_files.len() == 1u64
+        assert disk.open_files[0] == path
+    }
+}
+
+test "open and save report friendly errors for missing files or empty buffers" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("sanguine-app-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let state = sample_state()
+        state.buffers = Vec.new()
+        state.active = 0u64
+        handle_command(mut state, "/open ${t.path()}/missing.txt")
+        assert !state.status_ok
+        assert state.status.contains("Could not read")
+        handle_command(mut state, "/save")
+        assert !state.status_ok
+        assert state.status.contains("No file open")
+        handle_command(mut state, "/close")
+        assert !state.status_ok
+        assert state.status.contains("No open buffer")
+    }
+}
+
+test "shell commands echo into the terminal log and persist history" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("sanguine-app-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let state = sample_state()
+        state.cwd = t.path().clone()
+        handle_command(mut state, "!printf 'app shell'")
+        assert state.status_ok
+        assert state.mode is .Terminal
+        assert state.terminal_log.len() == 1u64
+        assert state.terminal_log[0].ok
+        assert state.terminal_log[0].output == "app shell"
+        handle_command(mut state, "!exit 7")
+        assert !state.status_ok
+        assert state.terminal_log.len() == 2u64
+        assert state.terminal_log[1].command == "exit 7"
+        assert state.terminal_log[1].ok == false
+        let disk = load_workspace()
+        assert disk.history.len() == 2u64
+        assert disk.history[0] == "!printf 'app shell'"
+    }
+}
+
+test "mode and pair commands validate arguments and surface status" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("sanguine-app-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let state = sample_state()
+        handle_command(mut state, "/mode bogus")
+        assert !state.status_ok
+        assert state.status.contains("Unknown workspace")
+        handle_command(mut state, "/mode terminal")
+        assert state.status_ok
+        assert state.mode is .Terminal
+        handle_command(mut state, "/pair")
+        assert state.status_ok
+        assert state.status.contains("SANG-ABCD-1234-EF01")
+        handle_command(mut state, "/pair SANG-0000")
+        assert !state.status_ok
+        assert state.status.contains("mismatch")
+        handle_command(mut state, "/pair sang-abcd-1234-ef01")
+        assert state.status_ok
+        assert state.mode is .Relay
+    }
+}
+
+test "clear terminal empties log without touching notes" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live, std.sys.SystemProcess } {
+        let t = std.test.TempDir.with_prefix("sanguine-app-")?
+        defer std.test.TempDir.close_quiet(move t)
+        std.sys.Env.Test.set("SANGUINE_WORKSPACE_DIR", t.path().clone())
+        let state = sample_state()
+        state.mode = .Notes
+        state.terminal_log.push(CommandRecord { command: "ls".clone(), output: "a".clone(), ok: true })
+        handle_command(mut state, "/clear")
+        assert state.terminal_log.len() == 0u64
+        assert state.mode is .Terminal
+        assert state.data.notes.len() == 2u64
+    }
 }

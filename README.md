@@ -4,11 +4,12 @@ Sanguine is a local workspace suite written in [Blood](https://github.com/anomal
 
 - **Multi-buffer Editor** — open several files at once, edit UTF-8 text with syntax highlighting, undo/redo, word-wise navigation, auto-indent, find, go-to-line, and dirty-state guards.
 - **Terminal** — run shell commands with a 120s timeout in the workspace directory and browse captured output.
-- **Notes & Tasks** — capture notes, add tasks, and toggle completion. State persists on disk.
+- **Notes & Tasks** — capture notes, add tasks, toggle completion, and delete items. Deletions are tombstoned so concurrent writers cannot resurrect them, while tombstones stay hidden from every user-facing view.
 - **Command Palette** — fuzzy-find workspace files and commands with `Ctrl+P` / `F2`.
-- **Relay** — start a pair-code-gated local HTTP dashboard plus JSON snapshot of the live workspace.
+- **Relay** — start a pair-code-gated local HTTP dashboard plus JSON API of the live workspace. Binds to localhost by default; pass `--lan` to expose it on a trusted LAN.
 - **Intent bar** — slash commands, command history recall, and natural-language aliases such as `show files`, `run tests`, `git status`, and `open notes`.
 - **Themes** — dark and persisted light theme.
+- **Crash-safe persistence** — atomic writes, a mirrored `.bak`, cross-process locking, revision compare-and-swap, three-way merging, and explicit corruption recovery.
 
 No cloud service is contacted. The assistant is a deterministic local intent planner that explains what it can do instead of pretending to be a remote model.
 
@@ -21,13 +22,18 @@ cd /root/work/sanguine
 ./sanguine              # launch the TUI in the current directory
 ./sanguine --help
 ./sanguine --version
-./sanguine doctor       # workspace health check
+./sanguine doctor       # read-only workspace health check (non-zero on problems)
 ./sanguine pair         # print the workspace pair code
-./sanguine snapshot     # print the workspace JSON snapshot
-./sanguine relay --port 8787
+./sanguine snapshot     # print the workspace JSON snapshot (tombstones hidden)
+./sanguine snapshot --redacted  # hide the pair code too
+./sanguine relay --port 8787    # localhost relay
+./sanguine relay --lan --port 8787  # explicitly expose on all interfaces
+./sanguine recover --confirm    # archive corrupt files as .corrupt and reset
 ```
 
 The relay can also be started and stopped from inside the TUI with `/share`.
+
+`SANGUINE_WORKSPACE_DIR` overrides the state directory (default: `.sanguine` in the current directory). Tests use it to isolate every workspace file, lock, command catalog, and relay PID/start file.
 
 ### Building from source
 
@@ -86,45 +92,59 @@ When the editor is focused, printable text, Enter, Backspace, Delete, arrows, Ho
 | `/note <text>` | Add a note |
 | `/todo <text>` | Add a task |
 | `/done <id>` | Toggle completion for a note/task id |
+| `/delete <id>` (also `/del`, `/rm`) | Delete a note/task (tombstoned for safe merges) |
 | `/mode editor\|terminal\|notes\|relay` | Switch workspace |
 | `/share` | Start or stop the relay child process |
 | `/pair <code>` | Verify this workspace's pair code |
 | `/theme` | Toggle dark/light theme |
 | `/clear` | Clear the terminal log |
 
-Natural-language aliases include `show files`, `where am i`, `git status`, `what changed`, `run tests`, `date`, `disk space`, `show processes`, `open notes`, `open editor`, `open terminal`, and `open relay`. Bare shell-looking input such as `ls -la` is executed directly.
+Natural-language aliases include `show files`, `where am i`, `git status`, `what changed`, `run tests`, `date`, `disk space`, `show processes`, `open notes`, `open editor`, `open terminal`, `open relay`, `delete note <id>`, and `remove task <id>`. Bare shell-looking input such as `ls -la` is executed directly.
 
 ## Relay
 
 `/share` (or `./sanguine relay --port N`) starts a detached child process that serves:
 
 - `GET /` — HTML dashboard with the active file preview and notes/tasks board.
-- `GET /snapshot.json` — pretty-printed JSON workspace state.
-- `GET /health` — `ok`.
-- `POST /api/write.json` — pair-gated write: `{"action":"note"|"task","text":"..."}` appends a note/task to the workspace and returns the updated workspace JSON (400 for unknown actions or malformed JSON).
+- `GET /snapshot.json` — pretty-printed JSON workspace state (pair code redacted, tombstones hidden).
+- `GET /health` — `ok\n` (the only unauthenticated route, intended for liveness probes).
+- `GET /api/state.json` — machine-readable workspace state (same redaction as the snapshot).
+- `GET /api/notes.json` — JSON array of visible notes/tasks only.
+- `GET /api/files.json` — JSON array of workspace files discovered for the palette.
+- `POST /api/write.json` — pair-gated write: `{"action":"note"|"task","text":"..."}` appends a note/task and returns the updated redacted workspace JSON.
 
-Every request re-reads `.sanguine/workspace.json`, so saved changes appear on refresh without IPC. The server binds all interfaces so it can be reached from another machine on a trusted LAN; replace `127.0.0.1` in the displayed URL with this machine's LAN IP. The relay PID is stored in `.sanguine/relay.pid`, and `/share` kills the recorded process when toggling off.
+Write responses are explicit about failures: `400` for malformed JSON, missing text, or unknown actions; `401` when the pair code is missing or invalid; `409` when another writer advanced the workspace revision before this write committed; `413` for bodies over 64 KiB (declared `Content-Length` is rejected before buffering); `429` when the visible-note limit is reached; and `500` when persistence fails (for example, a corrupt workspace). Tombstones never count toward the note limit, and visible capacity is enforced consistently with the TUI.
+
+Every request re-reads `.sanguine/workspace.json`, so saved changes appear on refresh without IPC. By default the server listens on `127.0.0.1` only. Pass `--lan` (or `sanguine relay --lan`) to bind all interfaces when exposing it to another machine on a trusted LAN. The relay PID and kernel start time are stored in `.sanguine/relay.pid` and `.sanguine/relay.start`; `/share` and `stop_relay` verify the recorded process identity before signalling, so a recycled PID is never killed by mistake.
 
 ### Access control
 
-The dashboard and snapshot are **pair-code gated**. Request the pair code with `?pair=SANG-XXXX-XXXX-XXXX` or the `X-Sanguine-Pair` header. Requests without a valid code receive an unlock page (`401`); `/health` stays open for liveness probes. Responses carry `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, and a restrictive `Content-Security-Policy`. The dashboard auto-refreshes every 3 seconds while keeping the pair token in the URL.
+The dashboard and all JSON endpoints except `/health` are **pair-code gated**. Request the pair code with `?pair=SANG-XXXX-XXXX-XXXX` or the `X-Sanguine-Pair` header. Requests without a valid strong code receive an unlock page or JSON error (`401`). Weak/legacy stored tokens fail closed and never grant access while the deterministic fallback is present. Responses carry `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, and a restrictive `Content-Security-Policy`. The dashboard auto-refreshes every 3 seconds while keeping the pair token in the URL; JSON responses redact the token.
 
-Pair codes are generated from OS entropy at first launch (`SANG-XXXX-XXXX-XXXX`); legacy deterministic codes are upgraded automatically at startup. The relay is still plain HTTP: it does not provide remote terminal/editor control or TLS. Use it only on trusted networks. Writes are limited to appending a note or task via `POST /api/write.json`.
+Pair codes are generated from OS entropy at first launch (`SANG-XXXX-XXXX-XXXX`); legacy deterministic codes are upgraded automatically at startup. The relay is still plain HTTP: it does not provide remote terminal/editor control or TLS. Use it only on trusted networks.
 
-## Persistence
+## Persistence and recovery
 
-Workspace notes/tasks, open buffers, command history, the active file, theme choice, and the pair code are stored in `.sanguine/workspace.json` under the directory where Sanguine runs. Writes are atomic (temp file + rename) and mirrored to `.sanguine/workspace.json.bak` so a crash or corrupt primary file falls back to the last known-good copy. Files themselves are ordinary files in that directory.
+Workspace notes/tasks, open buffers, command history, the active file, theme choice, and the pair code are stored in `.sanguine/workspace.json` (overridable with `SANGUINE_WORKSPACE_DIR`). Files themselves are ordinary files in that directory.
+
+- **Atomic writes** — the primary file and mirrored `.sanguine/workspace.json.bak` are written through exclusive sibling temp files and atomic replacement; a crash cannot leave torn JSON.
+- **Cross-process serialization** — saves take an exclusive advisory lock on `<workspace-dir>/workspace.lock` around the whole read-validate-write sequence.
+- **Revision CAS** — every save uses compare-and-swap on a monotonic `revision`; stale writers receive a conflict instead of silently clobbering a newer write.
+- **Three-way merge** — on a conflict, the app merges local changes from the last persisted snapshot with the newer disk state: concurrent creations with colliding ids are renumbered and both kept, deletions are tombstone-dominant, unchanged fields accept the changed side, and conflicting field edits resolve locally.
+- **Tombstones** — deletion marks an item `deleted: true` with empty text and keeps its id reserved. Tombstones are persisted for merge correctness but filtered from the TUI, snapshots, relay HTML, and all JSON APIs.
+- **Read-only diagnostics** — `sanguine doctor` reports `healthy`, `recovered from backup`, `missing`, or `corrupt`, hides the pair token, hides tombstones from counts, and exits non-zero when problems are found. It never mutates workspace files.
+- **Explicit recovery** — `sanguine recover` without `--confirm` only reports status and refuses corrupt workspaces with exit code 1, leaving bytes untouched. `sanguine recover --confirm` archives existing bad files as `workspace.json.corrupt[.N]` / `workspace.json.bak.corrupt[.N]` without overwriting prior archives, then writes a fresh workspace and pair code. Startup never silently resets a workspace where both primary and backup are unreadable.
 
 ## Architecture
 
-- `main.blood` — CLI argument parsing (TUI, relay, snapshot, pair, doctor, version), TUI runtime wiring, and relay server startup/shutdown.
-- `app.blood` — application state, multi-buffer model, undo/redo, palette, history, command dispatch, key/paste handling, theme selection, and view rendering.
+- `main.blood` — CLI argument handling (TUI, relay, snapshot, pair, doctor, recover, version), TUI runtime wiring, and relay server startup/shutdown.
+- `app.blood` — application state, multi-buffer model, undo/redo, palette, history, command dispatch, merge-aware persistence, key/paste handling, theme selection, and view rendering.
 - `editor.blood` — UTF-8-safe cursor and text-splice primitives, word navigation, find, auto-indent.
-- `logic.blood` — intent planner, modes, notes/tasks helpers, pair-code derivation, help text, command catalog.
-- `ops.blood` — file listing/walking, bounded file loading, atomic saves, timed shell execution, HTML escaping, relay process helpers.
-- `store.blood` — schema-versioned workspace JSON load/save with backup recovery and entropy-based pair tokens.
-- `relay.blood` — `http.App` layer for pair-gated dashboard, JSON snapshot, and health routes.
-- `*_tests.blood` — unit and headless `tui.TestApp` render/input tests, plus HTTP layer tests.
+- `logic.blood` — intent planner, modes, notes/tasks and tombstone helpers, pair-code derivation, help text, command catalog.
+- `ops.blood` — file listing/walking, bounded file loading, atomic saves, timed shell execution, HTML escaping, relay HTML, and relay process identity helpers.
+- `store.blood` — schema-versioned workspace JSON load/save with locking, CAS, three-way merge, backup recovery, corruption preservation, and entropy-based pair tokens.
+- `relay.blood` — `http.App` layer for the pair-gated dashboard, JSON snapshot/API, write endpoint, and health route.
+- `*_tests.blood` — unit, headless `tui.TestApp`, temp-isolated filesystem, and in-process HTTP layer tests.
 
 Dependencies from the Blood package registry: `tui`, `syntax`, `fuzzy`, and `http` (see `package.lock`).
 
@@ -137,4 +157,4 @@ cd /root/work/sanguine
 blood test
 ```
 
-The suite covers intent planning, task/note state, editor boundaries and UTF-8 editing, word navigation/find/goto, file/shell/HTML operations, workspace store round-trips, HTTP relay routes and pair-code gating, and headless TUI rendering, palette, buffer cycling, and undo/redo key handling.
+The suite includes 162 tests covering intent planning and local assistant replies, note/task lifecycle and tombstones, editor boundaries and UTF-8 editing, word navigation/find/goto/line operations, file/shell/HTML operations, proc stat and relay process identity parsing, workspace store round-trips, pair-code validation/migration, CAS conflicts, three-way merge cases, corrupt-file recovery and archive preservation, in-process HTTP relay gating/redaction/limits/write conflicts, and headless TUI rendering, palette, history, buffer cycling, undo/redo, and persistence flows. Every filesystem test runs in its own `TempDir` with `SANGUINE_WORKSPACE_DIR` overridden, so the suite never touches the repository workspace.
